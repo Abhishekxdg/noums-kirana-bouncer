@@ -28,6 +28,55 @@ const err = (server: string, tool: string, args: unknown, message: string): Tool
   return { content: [{ type: "text", text: `error: ${message}` }], isError: true };
 };
 
+// Product search for Hinglish and casual shopping words: aliases, plurals and small typos, best matches first.
+const ALIASES: Record<string, string[]> = {
+  doodh: ["milk"], dudh: ["milk"], milk: ["milk", "dairy"], chai: ["tea"], patti: ["tea"], chaipatti: ["tea"],
+  atta: ["atta", "flour"], maida: ["flour"], biscuit: ["biscuit", "parle", "good day", "oreo", "marie", "cookie"],
+  makkhan: ["butter"], makhan: ["butter"], dahi: ["curd"], paneer: ["paneer"], chawal: ["rice", "basmati"],
+  dal: ["dal", "toor"], tel: ["oil"], namak: ["salt"], cheeni: ["sugar"], shakkar: ["sugar"], pyaz: ["onion"], pyaaz: ["onion"],
+  kanda: ["onion"], tamatar: ["tomato"], alu: ["potato"], aloo: ["potato"], kela: ["banana"], dhaniya: ["coriander"],
+  sabun: ["dove", "dettol", "soap"], soap: ["dove", "dettol", "soap"], chips: ["lays", "kurkure", "bingo", "chips"],
+  namkeen: ["bhujia", "kurkure", "namkeen"], coke: ["coca-cola", "coke", "thums up"], pani: ["bisleri", "water"],
+  ghee: ["ghee"], coffee: ["coffee", "nescafe", "bru"], noodles: ["maggi", "noodles", "yippee", "chings"],
+  maggie: ["maggi"], chocolate: ["dairy milk", "kitkat", "chocolate"], detergent: ["ariel", "surf", "detergent"],
+  toothpaste: ["colgate", "toothpaste"], juice: ["real", "paper boat", "juice"], poha: ["poha"],
+  sweet: ["chocolate", "dairy milk", "kitkat", "biscuit", "sugar"], meetha: ["chocolate", "dairy milk", "sugar"], snack: ["chips", "bhujia", "kurkure", "lays", "bingo"],
+};
+const STOP = new Set(["and", "or", "the", "for", "with", "items", "item", "products", "product", "all", "available", "some", "any", "want", "need", "looking", "show", "me", "do", "you", "have", "ek", "do", "aur", "wala", "woh", "bhaiya", "please", "pack", "packet", "packets"]);
+const singular = (w: string) => (w.length > 4 && w.endsWith("es") ? w.slice(0, -2) : w.length > 3 && w.endsWith("s") ? w.slice(0, -1) : w);
+function within1(a: string, b: string) {
+  if (Math.abs(a.length - b.length) > 1) return false;
+  let i = 0, j = 0, edits = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) { i++; j++; continue; }
+    if (++edits > 1) return false;
+    if (a.length > b.length) i++; else if (b.length > a.length) j++; else { i++; j++; }
+  }
+  return edits + (a.length - i) + (b.length - j) <= 1;
+}
+function searchInventory<T extends { name: string; sku: string; category: string }>(inventory: T[], q: string): T[] {
+  if (!q) return inventory;
+  const words = q.split(/[^a-z0-9]+/).map(singular).filter((w) => w.length >= 2 && !STOP.has(w));
+  if (!words.length) return inventory;
+  const scored = inventory.map((item) => {
+    const hay = `${item.name} ${item.category} ${item.sku}`.toLowerCase();
+    const tokens = hay.split(/[^a-z0-9]+/).filter(Boolean).map(singular);
+    let score = 0;
+    for (const w of words) {
+      const alts = [w, ...(ALIASES[w] ?? []), ...Object.entries(ALIASES).filter(([k]) => k.length >= 4 && within1(k, w)).flatMap(([, v]) => v)];
+      let best = 0;
+      for (const t of alts) {
+        if (tokens.includes(t)) best = Math.max(best, t === w ? 4 : 3);
+        else if (hay.includes(t)) best = Math.max(best, t === w ? 3 : 2);
+        else if (t.length >= 4 && tokens.some((tok) => tok.length >= 4 && within1(tok, t))) best = Math.max(best, 1);
+      }
+      score += best;
+    }
+    return { item, score };
+  });
+  return scored.filter((x) => x.score > 0).sort((a, b) => b.score - a.score).slice(0, 12).map((x) => x.item);
+}
+
 // ---------------------------------------------------------------- 1. inventory
 function inventory(): McpServer {
   const s = new McpServer({ name: "sandbox-inventory", version: "1.0.0" });
@@ -39,20 +88,11 @@ function inventory(): McpServer {
   }, async (args) => {
     const st = load();
     const q = (args.query ?? "").trim().toLowerCase();
-    const aliases: Record<string, string[]> = {
-      doodh: ["milk", "dairy"], chai: ["tea"], atta: ["atta", "flour"], biscuit: ["biscuit", "parle", "good day", "oreo", "marie"],
-      makkhan: ["butter"], dahi: ["curd"], paneer: ["paneer"], chawal: ["rice", "basmati"], dal: ["dal", "toor"],
-      tel: ["oil"], namak: ["salt"], cheeni: ["sugar"], pyaz: ["onion"], tamatar: ["tomato"], alu: ["potato"],
-      kela: ["banana"], dhaniya: ["coriander"], sabun: ["dove", "dettol", "surf"], chips: ["lays", "kurkure", "bingo"],
-      coke: ["coca-cola", "thums up"], pani: ["bisleri", "water"],
-    };
-    const stop = new Set(["and", "or", "the", "for", "with", "items", "products", "all", "available"]);
-    const words = q ? q.split(/[^a-z0-9]+/).filter((w) => w.length >= 2 && !stop.has(w)) : [];
-    const terms = words.flatMap((w) => [w, ...(aliases[w] ?? [])]);
-    let items = terms.length
-      ? st.inventory.filter((i) => terms.some((t) => i.name.toLowerCase().includes(t) || i.sku.toLowerCase().includes(t) || i.category.toLowerCase().includes(t)))
-      : st.inventory;
-    if (terms.length && items.length === 0) items = st.inventory;
+    const items = searchInventory(st.inventory, q);
+    if (q && items.length === 0) {
+      const categories = [...new Set(st.inventory.map((i) => i.category))].sort();
+      return ok("inventory", "check_stock", args, { count: 0, items: [], note: `Nothing matches "${q}". Try a product or category name.`, categories });
+    }
     const enriched = items.map((i) => ({
       ...i,
       low_stock: i.stock <= i.reorder_level,
@@ -62,7 +102,7 @@ function inventory(): McpServer {
         return sub ? { sku: sub.sku, name: sub.name, price_inr: sub.price_inr, stock: sub.stock } : null;
       }).filter(Boolean),
     }));
-    return ok("inventory", "check_stock", args, { count: enriched.length, items: enriched });
+    return ok("inventory", "check_stock", args, { count: enriched.length, items: enriched, ...(q ? {} : { note: "Full shelf. Pass a query to narrow it down." }) });
   });
 
   s.registerTool("list_low_stock", {

@@ -817,6 +817,23 @@
   .restock-bar { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; }
   .restock-bar > div { flex: 1; min-width: 260px; }
 
+  .owner-modal { position: fixed; inset: 0; z-index: 130; background: rgba(0,0,0,0.6); display: grid; place-items: center; padding: 16px; }
+  .owner-modal[hidden] { display: none; }
+  .owner-card { width: min(380px, 100%); background: #141414; color: #f7f7f5; border: 1px solid rgba(255,255,255,0.14); border-radius: 14px; padding: 24px; display: flex; flex-direction: column; gap: 8px; }
+  .owner-card h2 { margin: 0; font-size: 18px; }
+  .owner-card p { margin: 0 0 8px; font-size: 13px; color: #b8b8b4; }
+  .owner-card label { font-size: 12px; font-weight: 600; color: #b8b8b4; }
+  .owner-card input { height: 44px; padding: 0 12px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.18); background: #0d0d0d; color: #fff; font: 400 16px var(--font-sans); }
+  .owner-card input:focus { outline: 2px solid var(--fb-brand); outline-offset: 1px; }
+  .owner-err { color: #ff6b81 !important; min-height: 18px; margin: 0 !important; }
+  .owner-actions { display: flex; gap: 8px; margin-top: 8px; }
+
+  .mcp-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+  @media (max-width: 900px) { .mcp-grid { grid-template-columns: 1fr; } }
+  .mcp-box { background: var(--fb-field); border: 1px solid var(--fb-border); border-radius: 10px; padding: 12px; min-width: 0; }
+  .mcp-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
+  .mcp-box pre { margin: 0; font-size: 11.5px; color: var(--fb-fg-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+
   /* Live alerts */
   .bx-alerts { position: fixed; right: 16px; bottom: calc(96px + var(--safe-b)); z-index: 120; display: flex; flex-direction: column; gap: 8px; width: min(360px, calc(100vw - 32px)); pointer-events: none; }
   .bx-alert { pointer-events: auto; background: #141414; color: #f7f7f5; border: 1px solid rgba(255,255,255,0.14); border-left: 4px solid #8b909a; border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
@@ -857,6 +874,16 @@
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <div class="bx-alerts" id="bxAlerts" aria-live="polite"></div>
+<div class="owner-modal" id="ownerModal" hidden>
+  <form class="owner-card" role="dialog" aria-modal="true" aria-labelledby="ownerTitle" onsubmit="event.preventDefault(); ownerLogin();">
+    <h2 id="ownerTitle">Store owner sign in</h2>
+    <p>Approving, rejecting, undoing and changing rules need the owner.</p>
+    <label for="ownerPass">Password</label>
+    <input id="ownerPass" type="password" autocomplete="current-password" required />
+    <p class="owner-err" id="ownerErr" role="alert"></p>
+    <div class="owner-actions"><button type="submit" class="b-btn b-btn-brand b-btn-lg">Sign in</button><button type="button" class="b-btn b-btn-lg" onclick="closeOwnerLogin()">Cancel</button></div>
+  </form>
+</div>
 
 <header class="topbar">
   <div class="tb-left">
@@ -1036,6 +1063,7 @@
           <button type="button" class="bx-switch" id="bxAdvSwitch" role="switch" aria-checked="false" onclick="setAdvanced(!bxAdvanced)">
             <span class="track" aria-hidden="true"></span>Advanced
           </button>
+          <button type="button" class="b-btn" id="ownerBtn" onclick="ownerButton()" hidden>Owner sign in</button>
           <button type="button" class="b-btn" id="bxNotifyBtn" onclick="enableDesktopAlerts()">Desktop alerts</button>
           <button type="button" class="b-btn" onclick="refreshAll()" title="Refresh (R)">
             <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>Refresh
@@ -2338,6 +2366,7 @@ function renderRules() {
       </div>
       ${error ? `<p class="b-muted" style="color:var(--bx-bad);margin:12px 0 0">${esc(error)}</p>` : ""}
     </div>
+    ${mcpPanel()}
     ${sim ? `
     <div class="b-panel">
       <h3 class="b-sec-h">What would change</h3>
@@ -2483,6 +2512,64 @@ async function startEvals() {
   evalData = d; renderEvals(); loadEvals();
 }
 loadEvals();
+
+// ---------- Owner sign-in ----------
+let owner = { required: false, signedIn: true };
+async function loadOwner() {
+  try { owner = await fetch("/api/owner/me").then((r) => r.json()); } catch {}
+  const b = document.getElementById("ownerBtn");
+  if (!b) return;
+  b.hidden = !owner.required;
+  b.textContent = owner.signedIn ? "Owner · Sign out" : "Owner sign in";
+}
+function ownerButton() { owner.signedIn ? ownerLogout() : openOwnerLogin(); }
+function openOwnerLogin() {
+  document.getElementById("ownerErr").textContent = "";
+  document.getElementById("ownerModal").hidden = false;
+  setTimeout(() => document.getElementById("ownerPass").focus(), 0);
+}
+function closeOwnerLogin() { document.getElementById("ownerModal").hidden = true; }
+async function ownerLogin() {
+  const r = await fetch("/api/owner/login", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ password: document.getElementById("ownerPass").value }) });
+  if (!r.ok) { document.getElementById("ownerErr").textContent = "That password isn't right."; return; }
+  document.getElementById("ownerPass").value = "";
+  closeOwnerLogin();
+  await loadOwner();
+  showToast("Signed in as the store owner. Try that again.");
+}
+async function ownerLogout() { await fetch("/api/owner/logout", { method: "POST" }); await loadOwner(); showToast("Signed out"); }
+// Any protected call that needs the owner opens the sign-in dialog.
+const _fetch = window.fetch.bind(window);
+window.fetch = async (...args) => {
+  const res = await _fetch(...args);
+  if (res.status === 401) {
+    res.clone().json().then((d) => { if (d?.error === "owner_sign_in_required") { owner.signedIn = false; loadOwner(); openOwnerLogin(); } }).catch(() => {});
+  }
+  return res;
+};
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !document.getElementById("ownerModal").hidden) closeOwnerLogin(); });
+loadOwner();
+
+// ---------- Owner's AI over MCP (Forkbase /mcp with OAuth) ----------
+function mcpPanel() {
+  const url = `${overview?.config?.forkbaseUrl || ""}/mcp`;
+  const snippets = {
+    "Claude Code": `claude mcp add --transport http noums ${url}`,
+    "Cursor": JSON.stringify({ mcpServers: { noums: { url } } }, null, 2),
+    "Claude Desktop": JSON.stringify({ mcpServers: { noums: { command: "npx", args: ["-y", "mcp-remote", url] } } }, null, 2),
+  };
+  return `<div class="b-panel">
+    <h3 class="b-sec-h">Run the store from your AI</h3>
+    <p class="b-sec-p">Connect Claude, Claude Code or Cursor to this store's Forkbase over MCP. You sign in once in the browser (OAuth). Your AI then works with your role: operators can review, approve, reject and undo runs; viewers can only read. Every action still goes through the same policy and audit ledger.</p>
+    <div class="mcp-grid">${Object.entries(snippets).map(([k, v]) => `
+      <div class="mcp-box"><div class="mcp-top"><strong>${k}</strong><button type="button" class="b-btn" onclick="copyText(this, ${esc(JSON.stringify(v))})">Copy</button></div><pre>${esc(v)}</pre></div>`).join("")}
+    </div>
+    <p class="b-muted" style="margin:12px 0 0">Try: <em>"Show runs waiting for approval and why"</em> · <em>"Approve the small reorders, reject the rest"</em> · <em>"What's low on stock?"</em> · <em>"Undo the last refund"</em></p>
+  </div>`;
+}
+function copyText(btn, text) {
+  navigator.clipboard?.writeText(text).then(() => { btn.textContent = "Copied"; setTimeout(() => (btn.textContent = "Copy"), 1500); }).catch(() => showToast("Copy failed"));
+}
 
 startLiveEvents();
 refreshAll();

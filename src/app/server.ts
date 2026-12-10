@@ -5,6 +5,7 @@
 import "dotenv/config";
 import express from "express";
 import { readFileSync } from "node:fs";
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { resolve } from "node:path";
 import { runSupportAgent, runSupportAgentStream } from "../agent/runner.ts";
 import { AGENT_NAME, FORKBASE_URL, MODEL, POLICY_NAME, env, raw } from "../forkbase/client.ts";
@@ -52,6 +53,41 @@ app.post("/api/forkbase/webhook", express.raw({ type: "*/*", limit: "1mb" }), (r
 });
 
 app.use(express.json({ limit: "1mb" }));
+
+// ---------- Owner sign-in (on when OWNER_PASSWORD is set) ----------
+// Protects every action that changes the store or the rules. Reading the Bouncer stays open.
+const OWNER_PASSWORD = () => process.env.OWNER_PASSWORD ?? "";
+const ownerSecret = () => createHmac("sha256", "noums-owner").update(`${OWNER_PASSWORD()}:${env("FORKBASE_SERVICE_KEY")}`).digest();
+const signOwner = (exp: number) => `${exp}.${createHmac("sha256", ownerSecret()).update(String(exp)).digest("hex")}`;
+function isOwner(req: express.Request) {
+  if (!OWNER_PASSWORD()) return true;
+  const raw = (req.headers.cookie ?? "").split(/;\s*/).find((c) => c.startsWith("noums_owner="))?.slice(12) ?? "";
+  const [exp, sig] = raw.split(".");
+  if (!exp || !sig || Number(exp) < Date.now()) return false;
+  const want = signOwner(Number(exp)).split(".")[1];
+  return want.length === sig.length && timingSafeEqual(Buffer.from(want), Buffer.from(sig));
+}
+function requireOwner(req: express.Request, res: express.Response, next: express.NextFunction) {
+  if (isOwner(req)) return next();
+  res.status(401).json({ error: "owner_sign_in_required", message: "Sign in as the store owner to do this." });
+}
+app.get("/api/owner/me", (req, res) => res.json({ required: Boolean(OWNER_PASSWORD()), signedIn: isOwner(req) }));
+app.post("/api/owner/login", (req, res) => {
+  const given = String(req.body?.password ?? "");
+  const want = OWNER_PASSWORD();
+  const ok = Boolean(want) && given.length === want.length && timingSafeEqual(Buffer.from(given), Buffer.from(want));
+  if (!ok) return res.status(401).json({ error: "wrong_password", message: "That password isn't right." });
+  const exp = Date.now() + 12 * 3600 * 1000;
+  const secure = req.secure || req.headers["x-forwarded-proto"] === "https" ? "; Secure" : "";
+  res.setHeader("Set-Cookie", `noums_owner=${signOwner(exp)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=43200${secure}`);
+  res.json({ ok: true });
+});
+app.post("/api/owner/logout", (_req, res) => {
+  res.setHeader("Set-Cookie", "noums_owner=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
+  res.json({ ok: true });
+});
+app.use(["/api/runs/:id/approve", "/api/runs/:id/reject", "/api/runs/:id/undo", "/api/policy/apply", "/api/sandbox", "/api/agents/restock/run", "/api/evals/run"], (req, res, next) =>
+  req.method === "GET" ? next() : requireOwner(req, res, next));
 app.use("/images", express.static(resolve("public/images")));
 
 // Proxy /mcp/* to the local isolated MCP sandbox server so hosted Forkbase can reach it over public HTTPS.

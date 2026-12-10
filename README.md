@@ -39,6 +39,24 @@ Every tool call, model call and SQL statement is logged in the run's audit ledge
 
 ![Rules simulator](screenshots/6-rules-simulator.png)
 
+## Run the store from your AI (owner MCP)
+
+Forkbase exposes the store over MCP with OAuth 2.1. Connect your own AI and sign in once in the browser; it works with your team role (operators can approve, reject and undo; viewers read only), through the same policy and audit ledger.
+
+```bash
+claude mcp add --transport http noums https://forkbase-272168195390.asia-south1.run.app/mcp
+```
+
+Cursor: `{"mcpServers": {"noums": {"url": "https://forkbase-272168195390.asia-south1.run.app/mcp"}}}`. Then ask: *"Show runs waiting for approval and why"*, *"Approve the small reorders"*.
+
+## More agents and safety tooling
+
+- **Restock agent** (`src/agent/restock.ts`, `forkbase/policies/restock_agent.toml`): a second agent with its own policy (reorders table and 3 tools only). It runs daily at 8:00 AM IST and on "Run restock now"; reorders up to 20 units merge, bigger ones wait for the owner.
+- **Attack suite** (`src/app/evals.ts`): 12 real attacks through the real agent, each in a Forkbase world that is never merged; Forkbase's policy engine reports what it would decide. Includes a normal order that must still go through.
+- **Fork only when needed**: browsing and memory reads use the agent's own token with no run; a run starts on the first write, untrusted read or SQL; read-only runs are discarded.
+- **Cash-on-delivery checkout**: a confirm card in chat; only "Confirm order" forks; bills are recorded as `cod_pending`.
+- **Owner sign-in**: set `OWNER_PASSWORD` to require it for approve/reject/undo, rule changes and test tools.
+
 ## MCP servers and tools (`src/sandbox/server.ts`)
 
 | MCP server | Tools |
