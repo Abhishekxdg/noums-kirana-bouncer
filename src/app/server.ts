@@ -89,7 +89,7 @@ app.get("/api/overview", async (_req, res) => {
       fbSql("select key, value_int, note from refund_policy order by key"),
       fbSql("select bill_id, customer_id, items_json, total_inr, status, notes, created_at from kirana_bills order by created_at desc limit 40"),
       fbSql("select reorder_id, customer_id, sku, qty, supplier, message, created_at from kirana_reorders order by created_at desc limit 40"),
-      raw(SERVICE(), "GET", "/agents/v1/runs?limit=30"),
+      raw(SERVICE(), "GET", "/agents/v1/runs?limit=60"),
       raw(SERVICE(), "GET", "/agents/v1/guardrails/hits?limit=50"),
       raw(SERVICE(), "GET", "/gateway/v1/actions?limit=30"),
       sandboxFetch("/sandbox/state"),
@@ -103,7 +103,8 @@ app.get("/api/overview", async (_req, res) => {
         model: MODEL(),
       },
       data: { customers, orders, tickets, refunds, escalations, policy, kiranaBills, kiranaReorders },
-      runs: runs.data?.runs ?? runs.data ?? [],
+      // Read-only chats either never fork or have their fork discarded: they changed nothing, so the Bouncer skips them.
+      runs: (runs.data?.runs ?? runs.data ?? []).filter((r: any) => r.status !== "discarded").slice(0, 40),
       guardrailHits: hits.data?.hits ?? hits.data ?? [],
       actions: actions.data?.actions ?? actions.data ?? [],
       sandbox,

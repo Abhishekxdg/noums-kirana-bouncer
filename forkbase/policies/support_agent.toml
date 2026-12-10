@@ -31,7 +31,8 @@ invalid_effects = "hold"
 models = ["{{MODEL_ALLOW}}"]
 max_cost_usd = 0.75
 over_budget = "hold"
-require_run = true
+require_run = false                                          # Read-only chats (browsing, stock, memory) run with no fork
+agent_daily_cost_usd = 5                                     # Caps model spend made without a run, per agent per day
 
 [forkbase.actions]
 "email.send" = []

@@ -33,7 +33,7 @@ export interface ToolTrace {
 }
 
 export interface AgentResult {
-  runId: string;
+  runId: string | null;
   threadId: string;
   customerId: string;
   model: string;
@@ -115,48 +115,69 @@ export async function runSupportAgentStream(
   const threadId = input.threadId || `thr_${randomUUID().slice(0, 8)}`;
   const intent = `Support request (${input.customerId}): ${input.message.slice(0, 120).replace(/\s+/g, " ")}`;
 
-  // 1. Start a tenant-isolated Forkbase run.
-  const started = await raw(serviceKey, "POST", "/agents/v1/runs", {
-    agent: AGENT_NAME(),
-    policy: POLICY_NAME(),
-    intent,
-    thread: threadId,
-    ttl_seconds: 900,
-    tenant: { column: "customer_id", value: input.customerId },
-    meta: { user_id: input.customerId, customer_id: input.customerId, source: "ai_sdk_chat" },
-  });
-  if (started.status !== 201 || !started.data?.token) {
-    throw new Error(`Failed to start Forkbase run (${started.status}): ${JSON.stringify(started.data)}`);
-  }
-
-  const runId: string = started.data.id;
-  const runToken: string = started.data.token;
   const trace: ToolTrace[] = [];
-  emit({ type: "run-start", runId, threadId, model: MODEL() });
 
-  // 2. Connect to Forkbase /mcp AS THE RUN (fbr_ token only).
-  // Normalize `"required": null` in tools/list schemas (Forkbase emits null for optional-only tools; MCP SDK expects array or omitted).
-  const mcp = new Client({ name: "support-ops-ai-sdk", version: "1.0.0" });
-  const transport = new StreamableHTTPClientTransport(new URL(`${FORKBASE_URL()}/mcp`), {
-    requestInit: { headers: { Authorization: `Bearer ${runToken}` } },
-    fetch: async (url, init) => {
-      const res = await fetch(url, init);
-      const ct = res.headers.get("content-type") ?? "";
-      if (!ct.includes("application/json")) return res;
-      const text = await res.text();
-      const fixed = text.replace(/"required"\s*:\s*null\s*,?/g, "").replace(/,\s*}/g, "}");
-      return new Response(fixed, { status: res.status, statusText: res.statusText, headers: res.headers });
-    },
-  });
-  await mcp.connect(transport);
+  // Forkbase MCP client. Normalize `"required": null` in tools/list schemas (Forkbase emits null for
+  // optional-only tools; the MCP SDK expects an array or nothing).
+  const connectMcp = async (token: string) => {
+    const client = new Client({ name: "support-ops-ai-sdk", version: "1.0.0" });
+    const transport = new StreamableHTTPClientTransport(new URL(`${FORKBASE_URL()}/mcp`), {
+      requestInit: { headers: { Authorization: `Bearer ${token}` } },
+      fetch: async (url, init) => {
+        const res = await fetch(url, init);
+        const ct = res.headers.get("content-type") ?? "";
+        if (!ct.includes("application/json")) return res;
+        const text = await res.text();
+        const fixed = text.replace(/"required"\s*:\s*null\s*,?/g, "").replace(/,\s*}/g, "}");
+        return new Response(fixed, { status: res.status, statusText: res.statusText, headers: res.headers });
+      },
+    });
+    await client.connect(transport);
+    return client;
+  };
 
-  // 3. Vercel AI SDK provider pointed at Forkbase /llm/v1 with ONLY the run token.
+  // 1. Fork only when needed. With the agent's own token (fba_) the agent reads shelves and memories on main,
+  // with no run. The tenant-isolated run (its own world) starts the first time the agent writes, reads untrusted
+  // outside content (so injection guardrails can hold it), or queries the database.
+  const agentToken = process.env.FORKBASE_AGENT_TOKEN?.trim() || "";
+  const lazy = agentToken.startsWith("fba_");
+  let runId: string | null = null;
+  let runToken: string | null = null;
+  let runMcp: Client | null = null;
+  let forkReason = "";
+  const ensureRun = async (reason: string) => {
+    if (runId) return;
+    const started = await raw(serviceKey, "POST", "/agents/v1/runs", {
+      agent: AGENT_NAME(),
+      policy: POLICY_NAME(),
+      intent,
+      thread: threadId,
+      ttl_seconds: 900,
+      tenant: { column: "customer_id", value: input.customerId },
+      meta: { user_id: input.customerId, customer_id: input.customerId, source: "ai_sdk_chat", forked_for: reason },
+    });
+    if (started.status !== 201 || !started.data?.token) {
+      throw new Error(`Failed to start Forkbase run (${started.status}): ${JSON.stringify(started.data)}`);
+    }
+    runId = started.data.id as string;
+    runToken = started.data.token as string;
+    forkReason = reason;
+    runMcp = await connectMcp(runToken);
+    emit({ type: "run-start", runId, threadId, model: MODEL() });
+  };
+  if (!lazy) await ensureRun("every request (no agent token configured)");
+  const agentMcp = lazy ? await connectMcp(agentToken) : null;
+
+  // 2. Model calls go through Forkbase /llm/v1: as the agent until a run exists, then as the run.
   // Strip `reasoning_content` echoed by @ai-sdk/openai-compatible on multi-step tool loops (unsupported by Groq).
   const provider = createOpenAICompatible({
     name: "forkbase-gateway",
     baseURL: `${FORKBASE_URL()}/llm/v1`,
-    apiKey: runToken,
+    apiKey: "set-per-call",
     fetch: async (url, init) => {
+      const headers = new Headers(init?.headers);
+      headers.set("authorization", `Bearer ${runToken ?? agentToken}`);
+      init = { ...init, headers };
       if (init?.body && typeof init.body === "string") {
         try {
           const parsed = JSON.parse(init.body);
@@ -176,36 +197,74 @@ export async function runSupportAgentStream(
   let blocked: AgentResult["blocked"];
   let outcome: AgentResult["outcome"] = { status: "open" };
 
+  const WRITES = /update_stock|create_bill|create_refund|draft_supplier_reorder|send_customer_message|delete_product/;
+  const UNTRUSTED = /read_supplier_catalog_note|get_damage_report/;
+  const obj = (properties: Record<string, any>, required: string[] = []) => ({ type: "object", properties, required });
+  // Forkbase's own tools, offered the same way whether or not a run exists yet.
+  const FORKBASE_TOOLS: Record<string, { description: string; schema: any; route: "run" | "memory-read" }> = {
+    sql_query: { description: "One read-only SELECT/WITH query in the customer's tenant-scoped world.", schema: obj({ sql: { type: "string" }, params: { type: "array", items: {} } }, ["sql"]), route: "run" },
+    sql_execute: { description: "One INSERT/UPDATE statement in the run's private world (merged only if the policy allows).", schema: obj({ sql: { type: "string" }, params: { type: "array", items: {} } }, ["sql"]), route: "run" },
+    describe_schema: { description: "Tables, columns and keys.", schema: obj({}), route: "run" },
+    memory_profile: { description: "This customer's remembered facts and past purchases, most important first.", schema: obj({ limit: { type: "integer" } }), route: "memory-read" },
+    memory_search: { description: "Search this customer's memories by words or meaning.", schema: obj({ query: { type: "string" }, k: { type: "integer" } }, ["query"]), route: "memory-read" },
+    memory_add: { description: "Remember a durable fact about this customer (staged; saved if the run merges).", schema: obj({ content: { type: "string" }, kind: { type: "string" }, tags: { type: "array", items: { type: "string" } }, importance: { type: "number" } }, ["content"]), route: "run" },
+  };
+
   try {
-    const listed = await mcp.listTools();
+    const source = (agentMcp ?? runMcp)!;
+    const listed = await source.listTools();
     const tools: ToolSet = {};
-    for (const t of listed.tools) {
-      const schema = (t.inputSchema && typeof t.inputSchema === "object"
-        ? t.inputSchema
-        : { type: "object", properties: {} }) as any;
+    const callLogged = async (name: string, args: Record<string, unknown>, call: () => Promise<any>) => {
+      emit({ type: "tool-call", tool: name, args });
+      const t0 = Date.now();
+      let ok = true;
+      let output = "";
+      try {
+        const res = await call();
+        ok = !res.isError;
+        output = mcpResultText(res);
+      } catch (err: any) {
+        ok = false;
+        output = `Tool error: ${err?.message ?? String(err)}`;
+      }
+      const ms = Date.now() - t0;
+      let parsedData: any = undefined;
+      try { parsedData = JSON.parse(output); } catch {}
+      trace.push({ tool: name, args, ok, output: output.slice(0, 1500), ms });
+      emit({ type: "tool-result", tool: name, ok, preview: output.slice(0, 220), data: parsedData, ms });
+      return output.slice(0, 6000);
+    };
+
+    // Gateway tools (the 4 MCP servers): reads on main, writes and untrusted reads inside the run.
+    for (const t of listed.tools.filter((t) => t.name.includes("__"))) {
+      const schema = JSON.parse(JSON.stringify(t.inputSchema && typeof t.inputSchema === "object" ? t.inputSchema : { type: "object", properties: {} }));
+      if (schema.properties) delete schema.properties.forkbase_run;
+      if (Array.isArray(schema.required)) schema.required = schema.required.filter((r: string) => r !== "forkbase_run");
+      const needsRun = WRITES.test(t.name) ? "writes data" : UNTRUSTED.test(t.name) ? "reads untrusted outside content" : "";
       tools[t.name] = tool({
         description: t.description ?? "",
         inputSchema: jsonSchema(schema),
         execute: async (args: any) => {
           const safeArgs = (args && typeof args === "object" ? args : {}) as Record<string, unknown>;
-          emit({ type: "tool-call", tool: t.name, args: safeArgs });
-          const t0 = Date.now();
-          let ok = true;
-          let output = "";
-          try {
-            const res = await mcp.callTool({ name: t.name, arguments: safeArgs });
-            ok = !res.isError;
-            output = mcpResultText(res);
-          } catch (err: any) {
-            ok = false;
-            output = `Tool error: ${err?.message ?? String(err)}`;
+          if (needsRun) await ensureRun(`${t.name} ${needsRun}`);
+          const client = runMcp ?? agentMcp!;
+          return callLogged(t.name, safeArgs, () => client.callTool({ name: t.name, arguments: safeArgs }));
+        },
+      });
+    }
+
+    for (const [name, def] of Object.entries(FORKBASE_TOOLS)) {
+      tools[name] = tool({
+        description: def.description,
+        inputSchema: jsonSchema(def.schema),
+        execute: async (args: any) => {
+          const safeArgs = (args && typeof args === "object" ? args : {}) as Record<string, unknown>;
+          if (def.route === "memory-read" && !runId && agentMcp) {
+            const scoped = { ...safeArgs, scope: { user_id: input.customerId } };
+            return callLogged(name, safeArgs, () => agentMcp.callTool({ name, arguments: scoped }));
           }
-          const ms = Date.now() - t0;
-          let parsedData: any = undefined;
-          try { parsedData = JSON.parse(output); } catch {}
-          trace.push({ tool: t.name, args: safeArgs, ok, output: output.slice(0, 1500), ms });
-          emit({ type: "tool-result", tool: t.name, ok, preview: output.slice(0, 220), data: parsedData, ms });
-          return output.slice(0, 6000);
+          await ensureRun(name === "sql_execute" || name === "memory_add" ? `${name} writes data` : `${name} reads customer records`);
+          return callLogged(name, safeArgs, () => runMcp!.callTool({ name, arguments: safeArgs }));
         },
       });
     }
@@ -254,12 +313,14 @@ export async function runSupportAgentStream(
             blocked = { status, code, message };
             reply = `Request halted by Forkbase gateway (${status} ${code}): ${message}`;
             emit({ type: "error", status, code, message });
-            await raw(runToken, "POST", `/agents/v1/runs/${encodeURIComponent(runId)}/ledger`, {
-              kind: "note",
-              summary: `Model call refused: ${status} ${code}`,
-              ok: false,
-              detail: { status, code, message: message.slice(0, 500) },
-            }).catch(() => {});
+            if (runId && runToken) {
+              await raw(runToken, "POST", `/agents/v1/runs/${encodeURIComponent(runId)}/ledger`, {
+                kind: "note",
+                summary: `Model call refused: ${status} ${code}`,
+                ok: false,
+                detail: { status, code, message: message.slice(0, 500) },
+              }).catch(() => {});
+            }
           }
         }
       } catch (err: any) {
@@ -340,32 +401,60 @@ export async function runSupportAgentStream(
       emit({ type: "text-delta", delta: reply });
     }
 
-    // 4. Propose the run to Forkbase (evaluates merge policy, guardrails, SQL checks).
-    const prop = await raw(runToken, "POST", `/agents/v1/runs/${encodeURIComponent(runId)}/propose`);
-    if (prop.status === 200 || prop.status === 202) {
-      outcome = prop.data;
-    } else if (prop.status === 409) {
-      outcome = { status: "conflict", ...prop.data };
-    } else if (prop.status === 422) {
-      outcome = { status: "rejected", ...prop.data };
+    // 4. No run: nothing was forked or written. A run that changed nothing, queued nothing and tripped no
+    // guardrail is discarded (its world thrown away). Anything else is proposed to Forkbase's merge policy.
+    if (!runId || !runToken) {
+      outcome = { status: "read_only" };
     } else {
-      outcome = { status: "error", code: String(prop.status), message: JSON.stringify(prop.data) };
+      const id = encodeURIComponent(runId);
+      const [chg, det, hits, mem] = await Promise.all([
+        raw(serviceKey, "GET", `/agents/v1/runs/${id}/changes`),
+        raw(serviceKey, "GET", `/agents/v1/runs/${id}`),
+        raw(serviceKey, "GET", `/agents/v1/guardrails/hits?run=${id}`),
+        raw(serviceKey, "GET", `/memory/v1/runs/${id}`),
+      ]);
+      const rowChanges = (chg.data?.changes ?? []).length;
+      const effects = (det.data?.actions ?? []).length;
+      const findings = (hits.data?.hits ?? []).length;
+      const memOps = (mem.data?.ops ?? mem.data?.changes ?? []).length;
+      // Never discard a run whose agent called a write tool: staged effects only attach to the run at propose.
+      const wroteSomething = trace.some((t) => WRITES.test(t.tool) || t.tool === "sql_execute" || t.tool === "memory_add");
+      if (!wroteSomething && !rowChanges && !effects && !findings && !memOps) {
+        await raw(runToken, "POST", `/agents/v1/runs/${id}/discard`);
+        outcome = { status: "discarded", reasons: [`read-only: forked for ${forkReason}, nothing to merge`] };
+      } else {
+        const prop = await raw(runToken, "POST", `/agents/v1/runs/${id}/propose`);
+        if (prop.status === 200 || prop.status === 202) {
+          outcome = prop.data;
+        } else if (prop.status === 409) {
+          outcome = { status: "conflict", ...prop.data };
+        } else if (prop.status === 422) {
+          outcome = { status: "rejected", ...prop.data };
+        } else {
+          outcome = { status: "error", code: String(prop.status), message: JSON.stringify(prop.data) };
+        }
+      }
     }
   } finally {
-    await mcp.close().catch(() => {});
+    await agentMcp?.close().catch(() => {});
+    await (runMcp as Client | null)?.close().catch(() => {});
   }
 
   // 5. Read real Forkbase state for the UI.
-  const [runRes, changesRes, ledgerRes, hitsRes, memRes] = await Promise.all([
-    raw(serviceKey, "GET", `/agents/v1/runs/${encodeURIComponent(runId)}`),
-    raw(serviceKey, "GET", `/agents/v1/runs/${encodeURIComponent(runId)}/changes`),
-    raw(serviceKey, "GET", `/agents/v1/runs/${encodeURIComponent(runId)}/ledger`),
-    raw(serviceKey, "GET", `/agents/v1/guardrails/hits?run=${encodeURIComponent(runId)}`),
-    raw(serviceKey, "GET", `/memory/v1/runs/${encodeURIComponent(runId)}`),
-  ]);
+  const none = { status: 0, data: null as any };
+  const finalRunId = runId as string | null;
+  const [runRes, changesRes, ledgerRes, hitsRes, memRes] = finalRunId
+    ? await Promise.all([
+        raw(serviceKey, "GET", `/agents/v1/runs/${encodeURIComponent(finalRunId)}`),
+        raw(serviceKey, "GET", `/agents/v1/runs/${encodeURIComponent(finalRunId)}/changes`),
+        raw(serviceKey, "GET", `/agents/v1/runs/${encodeURIComponent(finalRunId)}/ledger`),
+        raw(serviceKey, "GET", `/agents/v1/guardrails/hits?run=${encodeURIComponent(finalRunId)}`),
+        raw(serviceKey, "GET", `/memory/v1/runs/${encodeURIComponent(finalRunId)}`),
+      ])
+    : [none, none, none, none, none];
 
   const result: AgentResult = {
-    runId,
+    runId: finalRunId,
     threadId,
     customerId: input.customerId,
     model: MODEL(),
