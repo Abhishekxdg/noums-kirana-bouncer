@@ -8,6 +8,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { runSupportAgent, runSupportAgentStream } from "../agent/runner.ts";
 import { AGENT_NAME, FORKBASE_URL, MODEL, POLICY_NAME, env, raw } from "../forkbase/client.ts";
+import { applyLimits, broadcast, currentPolicy, eventStream, simulate, startEventFeed, verifyWebhook } from "./bouncer.ts";
 
 const PORT = Number(process.env.PORT ?? process.env.APP_PORT ?? 3000);
 const SANDBOX_LOCAL = () => `http://127.0.0.1:${process.env.SANDBOX_PORT ?? 4100}`;
@@ -38,6 +39,15 @@ async function sandboxFetch(path: string, method = "GET", body?: unknown) {
 }
 
 const app = express();
+
+// Forkbase run events (signed). Registered before the JSON parser so the signature is checked on the raw body.
+app.post("/api/forkbase/webhook", express.raw({ type: "*/*", limit: "1mb" }), (req, res) => {
+  const body = Buffer.isBuffer(req.body) ? req.body.toString("utf8") : "";
+  if (!verifyWebhook(body, req.header("forkbase-signature"))) return res.status(401).json({ error: "bad signature" });
+  try { broadcast(JSON.parse(body)); } catch { /* ignore malformed */ }
+  res.json({ ok: true });
+});
+
 app.use(express.json({ limit: "1mb" }));
 app.use("/images", express.static(resolve("public/images")));
 
@@ -209,6 +219,23 @@ app.post("/api/sandbox/reset", async (_req, res) => {
   }
 });
 
+app.get("/api/events/stream", eventStream);
+
+app.get("/api/policy/limits", async (_req, res) => {
+  try { res.json((await currentPolicy()).limits); } catch (e: any) { res.status(500).json({ error: e?.message ?? String(e) }); }
+});
+
+app.post("/api/policy/simulate", async (req, res) => {
+  try { res.json(await simulate(req.body)); } catch (e: any) { res.status(400).json({ error: e?.message ?? String(e) }); }
+});
+
+app.post("/api/policy/apply", async (req, res) => {
+  try { res.json({ ok: true, limits: await applyLimits(req.body) }); } catch (e: any) { res.status(400).json({ error: e?.message ?? String(e) }); }
+});
+
 app.get("/health", (_req, res) => res.json({ ok: true }));
 
-app.listen(PORT, "0.0.0.0", () => console.log(`[app] NOUMS Kirana & Support UI on http://0.0.0.0:${PORT}`));
+app.listen(PORT, "0.0.0.0", () => {
+  console.log(`[app] NOUMS Kirana & Support UI on http://0.0.0.0:${PORT}`);
+  startEventFeed().catch((e) => console.warn("[bouncer] event feed failed:", e?.message));
+});

@@ -785,6 +785,38 @@
   .attack-card .b-muted { font-size: 13px; }
   .attack-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
 
+  /* Rules (policy simulator) */
+  .rule-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(160px, 320px); gap: 8px 24px; align-items: center; padding: 16px 0; border-top: 1px solid var(--fb-border); }
+  .rule-text { font-size: 15px; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+  .rule-text b { font-size: 18px; color: #fff; }
+  .rule-was { font-size: 12px; color: var(--bx-warn); }
+  .rule-row input[type="range"] { width: 100%; accent-color: var(--fb-brand); height: 28px; cursor: pointer; }
+  .rule-fixed { display: flex; flex-direction: column; gap: 8px; padding-top: 16px; border-top: 1px solid var(--fb-border); font-size: 13px; color: var(--fb-fg-2); }
+  .rule-fixed > div { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  .sim-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .sim-stats > div { padding: 12px 16px; border-radius: 10px; background: var(--fb-field); border: 1px solid var(--fb-border); }
+  .sim-stats > div.hot { border-color: var(--bx-warn-line); }
+  .sim-stats span { display: block; font-size: 12px; color: var(--fb-fg-2); }
+  .sim-stats b { font-size: 22px; }
+  tr.sim-changed td { background: #17160d; }
+  @media (max-width: 640px) { .rule-row { grid-template-columns: 1fr; } .sim-stats { grid-template-columns: 1fr; } }
+
+  /* Live alerts */
+  .bx-alerts { position: fixed; right: 16px; bottom: calc(96px + var(--safe-b)); z-index: 120; display: flex; flex-direction: column; gap: 8px; width: min(360px, calc(100vw - 32px)); pointer-events: none; }
+  .bx-alert { pointer-events: auto; background: #141414; color: #f7f7f5; border: 1px solid rgba(255,255,255,0.14); border-left: 4px solid #8b909a; border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+  .bx-alert.held { border-left-color: #fee142; }
+  .bx-alert.merged { border-left-color: #2cd88a; }
+  .bx-alert.rejected { border-left-color: #ff6b81; }
+  .bx-alert-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .bx-alert-top strong { font-size: 14px; }
+  .bx-alert.held .bx-alert-top strong { color: #fee142; }
+  .bx-alert-x { width: 28px; height: 28px; border: 0; background: transparent; color: #b8b8b4; font-size: 18px; cursor: pointer; border-radius: 6px; }
+  .bx-alert-x:hover { background: #262626; color: #fff; }
+  .bx-alert-body { color: #b8b8b4; line-height: 1.4; }
+  .bx-alert-actions { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  .bx-alert-btn { height: 32px; padding: 0 12px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.18); background: #fff; color: #141414; font: 600 12.5px var(--font-sans); cursor: pointer; }
+  .bx-alert-link { color: #fee142; font-size: 12.5px; font-weight: 600; }
+
   /* Advanced mode: technical details only */
   .backend-wrap:not(.bx-adv) .adv-only { display: none !important; }
 
@@ -808,6 +840,7 @@
 <body>
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
+<div class="bx-alerts" id="bxAlerts" aria-live="polite"></div>
 
 <header class="topbar">
   <div class="tb-left">
@@ -987,6 +1020,7 @@
           <button type="button" class="bx-switch" id="bxAdvSwitch" role="switch" aria-checked="false" onclick="setAdvanced(!bxAdvanced)">
             <span class="track" aria-hidden="true"></span>Advanced
           </button>
+          <button type="button" class="b-btn" id="bxNotifyBtn" onclick="enableDesktopAlerts()">Desktop alerts</button>
           <button type="button" class="b-btn" onclick="refreshAll()" title="Refresh (R)">
             <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>Refresh
           </button>
@@ -1015,6 +1049,7 @@
 
       <div id="btab-threats" style="display:none"></div>
       <div id="btab-inventory" style="display:none"></div>
+      <div id="btab-rules" style="display:none"></div>
 
       <div id="btab-lab" style="display:none">
         <div class="b-panel">
@@ -1679,11 +1714,12 @@ function setAdvanced(on) {
 
 function showBackendTab(name) {
   bxTab = name;
-  ["inbox", "threats", "inventory", "lab", "records"].forEach((t) => {
+  ["inbox", "threats", "inventory", "rules", "lab", "records"].forEach((t) => {
     const el = document.getElementById("btab-" + t);
     if (el) el.style.display = t === name ? "block" : "none";
   });
   renderTabs();
+  if (name === "rules" && !bxRules.live) loadRules();
 }
 
 function renderTabs() {
@@ -1695,6 +1731,7 @@ function renderTabs() {
     ["inbox", "Approvals", held, held > 0],
     ["threats", "Threats caught", hits, false],
     ["inventory", "Inventory", low, low > 0],
+    ["rules", "Rules", null, false],
     ["lab", "Test lab", null, false],
     ...(bxAdvanced ? [["records", "Records", null, false]] : []),
   ];
@@ -1922,7 +1959,7 @@ function renderBackend() {
   const low = inv.filter((i) => i.stock <= i.reorder_level);
 
   document.getElementById("bxLive").classList.toggle("off", !bxOnline);
-  document.getElementById("bxLiveText").textContent = bxOnline ? "Live" : "Offline";
+  document.getElementById("bxLiveText").textContent = bxOnline ? (bxFeed ? "Live · instant" : "Live") : "Offline";
   document.getElementById("bxSummary").textContent = held
     ? `${plural(held, "request")} waiting for your decision. Nothing reaches your store until you approve.`
     : "All clear. Every agent action stops here before it touches your store.";
@@ -2056,7 +2093,8 @@ document.addEventListener("keydown", (e) => {
 
 setInterval(() => {
   const active = document.getElementById("view-backend")?.classList.contains("active");
-  if (active && document.visibilityState === "visible" && !bxBusy && !bxRejectOpen) refreshAll();
+  if (bxFeed && Date.now() - bxLastRefresh < 30000) return;
+  if (active && document.visibilityState === "visible" && !bxBusy && !bxRejectOpen) { bxLastRefresh = Date.now(); refreshAll(); }
 }, 6000);
 
 async function plantSupplierNote() {
@@ -2105,6 +2143,170 @@ async function resetSandbox() {
   await refreshAll();
 }
 
+
+// ============== RULES (policy simulator) ==============
+let bxRules = { live: null, draft: null, sim: null, busy: false, armed: false, error: "" };
+
+async function loadRules() {
+  try {
+    const live = await fetch("/api/policy/limits").then((r) => r.json());
+    if (live.error) throw new Error(live.error);
+    bxRules.live = live;
+    if (!bxRules.draft) bxRules.draft = { ...live };
+  } catch (e) { bxRules.error = String(e.message || e); }
+  renderRules();
+}
+
+function setDraft(key, value) {
+  bxRules.draft = { ...bxRules.draft, [key]: Number(value) };
+  bxRules.sim = null; bxRules.armed = false;
+  renderRules();
+}
+
+async function simulateRules() {
+  bxRules.busy = true; bxRules.error = ""; renderRules();
+  try {
+    const r = await fetch("/api/policy/simulate", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(bxRules.draft) });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || "Simulation failed");
+    bxRules.sim = d;
+  } catch (e) { bxRules.error = String(e.message || e); }
+  bxRules.busy = false; renderRules();
+}
+
+async function applyRules() {
+  if (!bxRules.armed) { bxRules.armed = true; renderRules(); setTimeout(() => { bxRules.armed = false; renderRules(); }, 4000); return; }
+  bxRules.busy = true; bxRules.armed = false; renderRules();
+  try {
+    const r = await fetch("/api/policy/apply", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(bxRules.draft) });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || "Apply failed");
+    bxRules.live = d.limits; bxRules.draft = { ...d.limits }; bxRules.sim = null;
+    showToast("New rules are live. They apply to the next agent run.");
+  } catch (e) { bxRules.error = String(e.message || e); }
+  bxRules.busy = false; renderRules();
+}
+
+function renderRules() {
+  const el = document.getElementById("btab-rules");
+  if (!el) return;
+  const { live, draft, sim, busy, armed, error } = bxRules;
+  if (!live || !draft) { el.innerHTML = `<div class="b-panel"><div class="bx-empty">${error ? esc(error) : "Loading rules…"}</div></div>`; return; }
+  const dirty = draft.orderCapInr !== live.orderCapInr || draft.reorderCapQty !== live.reorderCapQty;
+  const dial = (key, label, unit, max, step, val, liveVal) => `
+    <div class="rule-row">
+      <div class="rule-text">${label} <b class="num">${unit === "₹" ? "₹" + val.toLocaleString("en-IN") : val + " " + unit}</b>${val !== liveVal ? `<span class="rule-was">live: ${unit === "₹" ? "₹" + liveVal.toLocaleString("en-IN") : liveVal + " " + unit}</span>` : ""}</div>
+      <input type="range" min="0" max="${max}" step="${step}" value="${val}" aria-label="${esc(label)}" oninput="setDraft('${key}', this.value)" />
+    </div>`;
+  const s = sim?.summary;
+  el.innerHTML = `
+    <div class="b-panel">
+      <h3 class="b-sec-h">Auto-merge rules</h3>
+      <p class="b-sec-p">What the agent may do on its own. Anything outside these rules waits for you in Approvals. Rules are policy-as-code in Forkbase and apply to the next run.</p>
+      ${dial("orderCapInr", "Customer orders apply automatically up to", "₹", 2000, 50, draft.orderCapInr, live.orderCapInr)}
+      ${dial("reorderCapQty", "Supplier reorders apply automatically up to", "units", 100, 5, draft.reorderCapQty, live.reorderCapQty)}
+      <div class="rule-fixed">
+        <div><span class="badge b-done">Auto</span> Damage refunds up to $150 (tool limit + refund policy table)</div>
+        <div><span class="badge b-held">Always held</span> Refunds over $150 · product deletes · failed business checks</div>
+        <div><span class="badge b-error">Caught</span> Prompt injection in files, notes and tool results · over budget · unsafe tool arguments</div>
+      </div>
+      <div class="bx-v-actions" style="margin-top:16px">
+        <button type="button" class="b-btn b-btn-brand b-btn-lg" onclick="simulateRules()" ${busy ? "disabled" : ""}>${busy ? "Working…" : "Preview on past runs"}</button>
+        <button type="button" class="b-btn b-btn-lg ${armed ? "armed" : ""}" onclick="applyRules()" ${busy || !dirty || !sim ? "disabled" : ""} title="${!sim ? "Preview first" : ""}">${armed ? "Click again to go live" : "Apply to live policy"}</button>
+        ${dirty && sim ? `<span class="bx-hint">Previewed. Applying changes the live Forkbase policy.</span>` : !dirty ? `<span class="bx-hint">Move a slider to try a new rule.</span>` : `<span class="bx-hint">Preview before applying.</span>`}
+      </div>
+      ${error ? `<p class="b-muted" style="color:var(--bx-bad);margin:12px 0 0">${esc(error)}</p>` : ""}
+    </div>
+    ${sim ? `
+    <div class="b-panel">
+      <h3 class="b-sec-h">What would change</h3>
+      <p class="b-sec-p">Replays the last ${s.runs} decided runs' recorded actions against the draft rules. Held runs are also checked by Forkbase's merge engine against the draft policy, without merging anything.</p>
+      <div class="sim-stats">
+        <div><span>Auto-apply now</span><b class="num">${s.autoNow}/${s.runs}</b></div>
+        <div><span>With draft rules</span><b class="num">${s.autoNext}/${s.runs}</b></div>
+        <div class="${s.changed ? "hot" : ""}"><span>Runs that change</span><b class="num">${s.changed}</b></div>
+      </div>
+      <table><thead><tr><th>Request</th><th>Today</th><th></th><th>With draft</th><th>Why</th><th class="adv-only">Engine</th></tr></thead><tbody>
+      ${sim.rows.sort((a, b) => Number(b.changed) - Number(a.changed)).map((r) => `
+        <tr class="${r.changed ? "sim-changed" : ""}">
+          <td><button type="button" class="link-btn" onclick="goToRun('${esc(r.id)}')">${esc(parseIntent(r.intent).text.slice(0, 70))}</button></td>
+          <td>${r.now === "auto" ? `<span class="badge b-done">Auto</span>` : `<span class="badge b-held">Held</span>`}</td>
+          <td aria-hidden="true">${r.changed ? "→" : ""}</td>
+          <td>${r.next === "auto" ? `<span class="badge b-done">Auto</span>` : `<span class="badge b-held">Held</span>`}</td>
+          <td class="b-muted">${esc(r.reasons.map(humanReason).join(" · ") || "Within the rules")}</td>
+          <td class="adv-only">${r.engine ? (r.engine.merges ? `<span class="badge b-done">merges</span>` : `<span class="badge b-held" title="${esc(r.engine.broken.join("; "))}">held</span>`) : `<span class="bx-faint">—</span>`}</td>
+        </tr>`).join("")}
+      </tbody></table>
+    </div>` : ""}`;
+}
+
+// ============== LIVE RUN EVENTS (Forkbase webhooks -> SSE) ==============
+let bxFeed = null;
+let bxLastRefresh = 0;
+
+function startLiveEvents() {
+  if (!window.EventSource) return;
+  const es = new EventSource("/api/events/stream");
+  es.onmessage = (m) => {
+    let ev; try { ev = JSON.parse(m.data); } catch { return; }
+    if (ev.type === "hello") { bxFeed = ev.mode; updateLiveChip(); return; }
+    onRunEvent(ev);
+  };
+  es.onerror = () => { bxFeed = null; updateLiveChip(); };
+}
+
+function updateLiveChip() {
+  const t = document.getElementById("bxLiveText");
+  if (t && bxOnline) t.textContent = bxFeed ? "Live · instant" : "Live";
+}
+
+function onRunEvent(ev) {
+  const title = parseIntent(ev.intent || "").text || "An agent request";
+  if (ev.type === "run.held") {
+    pushAlert({ kind: "held", title: "Held for your approval", body: title, run: ev.run, approvalUrl: ev.approval_url });
+    if (window.Notification && Notification.permission === "granted") {
+      try { new Notification("NOUMS Bouncer: approval needed", { body: title, tag: ev.run }); } catch {}
+    }
+  } else if (ev.type === "run.merged") {
+    pushAlert({ kind: "merged", title: "Allowed and applied", body: title, run: ev.run });
+  } else if (ev.type === "run.rejected") {
+    pushAlert({ kind: "rejected", title: "Rejected", body: title, run: ev.run });
+  } else if (ev.type === "run.undone") {
+    pushAlert({ kind: "undone", title: "Undone", body: title, run: ev.run });
+  } else return;
+  bxLastRefresh = Date.now();
+  refreshAll().then(() => { if (bxSel === ev.run) loadDetail(ev.run, true); });
+}
+
+function pushAlert({ kind, title, body, run, approvalUrl }) {
+  const stack = document.getElementById("bxAlerts");
+  if (!stack) return;
+  const el = document.createElement("div");
+  el.className = `bx-alert ${kind}`;
+  el.setAttribute("role", kind === "held" ? "alert" : "status");
+  el.innerHTML = `
+    <div class="bx-alert-top"><strong>${esc(title)}</strong><button type="button" class="bx-alert-x" aria-label="Dismiss">×</button></div>
+    <div class="bx-alert-body">${esc(body.slice(0, 120))}</div>
+    <div class="bx-alert-actions">
+      <button type="button" class="bx-alert-btn" data-run="${esc(run || "")}">Open in Bouncer</button>
+      ${approvalUrl ? `<a class="bx-alert-link" href="${esc(approvalUrl)}" target="_blank" rel="noreferrer">One-tap approve ↗</a>` : ""}
+    </div>`;
+  el.querySelector(".bx-alert-x").onclick = () => el.remove();
+  el.querySelector(".bx-alert-btn").onclick = () => { el.remove(); switchView("backend"); if (run) goToRun(run); };
+  stack.prepend(el);
+  while (stack.children.length > 4) stack.lastChild.remove();
+  setTimeout(() => el.remove(), kind === "held" ? 20000 : 7000);
+}
+
+async function enableDesktopAlerts() {
+  if (!window.Notification) { showToast("This browser doesn't support notifications"); return; }
+  const p = await Notification.requestPermission();
+  showToast(p === "granted" ? "Desktop alerts on. You'll be pinged when a run is held." : "Desktop alerts blocked in browser settings");
+  const b = document.getElementById("bxNotifyBtn");
+  if (b && p === "granted") b.textContent = "Alerts on";
+}
+
+startLiveEvents();
 refreshAll();
 </script>
 </body>
