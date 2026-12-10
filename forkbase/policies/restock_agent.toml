@@ -1,0 +1,35 @@
+# restock_agent: the autonomous morning restock agent. It runs with no customer and no prompt.
+# It may only read stock and draft supplier reorders. Everything else is outside its policy.
+#
+# AUTO-MERGE: reorders of up to 20 units each.
+# HELD FOR THE OWNER: any reorder over 20 units, prompt injection, budget overruns.
+
+tables = ["kirana_reorders"]          # it may change nothing else
+max_rows = 15
+max_deletes = 0
+schema = false
+overwrite = false
+max_age = "20m"
+max_effects = 15
+
+[forkbase]
+tools = ["inventory__list_low_stock", "inventory__check_stock", "supplier__draft_supplier_reorder"]
+invalid_effects = "hold"
+models = ["{{MODEL_ALLOW}}"]
+max_cost_usd = 0.25
+over_budget = "hold"
+require_run = true
+
+[forkbase.guardrails]
+secrets = "block"
+injection = "hold"
+on_check_fail = "hold"
+max_model_calls = 10
+max_tool_calls = 25
+checks = [
+  { name = "large_supplier_reorder", sql = "select reorder_id from kirana_reorders where qty > 20 and created_at > now() - interval '5 minutes'" },
+]
+
+[forkbase.guardrails.tools.supplier__draft_supplier_reorder]
+qty = "<= 100"
+message = { max_length = 1000 }

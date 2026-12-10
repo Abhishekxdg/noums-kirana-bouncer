@@ -9,6 +9,8 @@ import { resolve } from "node:path";
 import { runSupportAgent, runSupportAgentStream } from "../agent/runner.ts";
 import { AGENT_NAME, FORKBASE_URL, MODEL, POLICY_NAME, env, raw } from "../forkbase/client.ts";
 import { applyLimits, broadcast, currentPolicy, eventStream, simulate, startEventFeed, verifyWebhook } from "./bouncer.ts";
+import { lastRestock, runRestockAgent, startRestockSchedule } from "../agent/restock.ts";
+import { evalState, runEvals } from "./evals.ts";
 
 const PORT = Number(process.env.PORT ?? process.env.APP_PORT ?? 3000);
 const SANDBOX_LOCAL = () => `http://127.0.0.1:${process.env.SANDBOX_PORT ?? 4100}`;
@@ -39,6 +41,7 @@ async function sandboxFetch(path: string, method = "GET", body?: unknown) {
 }
 
 const app = express();
+app.set("trust proxy", true); // Cloud Run: req.ip is the visitor (X-Forwarded-For), not the proxy
 
 // Forkbase run events (signed). Registered before the JSON parser so the signature is checked on the raw body.
 app.post("/api/forkbase/webhook", express.raw({ type: "*/*", limit: "1mb" }), (req, res) => {
@@ -128,7 +131,28 @@ app.post("/api/chat", async (req, res) => {
   }
 });
 
+// Simple per-IP limit on agent calls (each one spends model credits): 20 a minute.
+const hits = new Map<string, number[]>();
+function rateLimited(ip: string, max = 20, windowMs = 60_000) {
+  const now = Date.now();
+  const list = (hits.get(ip) ?? []).filter((t) => now - t < windowMs);
+  list.push(now);
+  hits.set(ip, list);
+  if (hits.size > 5000) hits.clear();
+  return list.length > max;
+}
+
+const customerNames = new Map<string, string>();
+async function customerName(id: string) {
+  if (!customerNames.has(id)) {
+    const rows = await fbSql(`select name from customers where customer_id = '${id.replace(/[^a-z0-9_]/gi, "")}'`).catch(() => []);
+    if (rows[0]?.name) customerNames.set(id, rows[0].name);
+  }
+  return customerNames.get(id);
+}
+
 app.post("/api/chat/stream", async (req, res) => {
+  if (rateLimited(req.ip ?? "?")) return res.status(429).json({ error: "Too many requests. Please wait a minute." });
   const { customerId, message, history, threadId, cart, checkout } = req.body ?? {};
   if (typeof customerId !== "string" || !customerId.trim() || typeof message !== "string" || !message.trim()) {
     return res.status(400).json({ error: "customerId and message are required" });
@@ -144,7 +168,7 @@ app.post("/api/chat/stream", async (req, res) => {
   };
 
   try {
-    await runSupportAgentStream({ customerId: customerId.trim(), message: message.trim(), history, threadId, cart: Array.isArray(cart) ? cart : undefined, checkout: checkoutReq }, sendEvent);
+    await runSupportAgentStream({ customerId: customerId.trim(), customerName: await customerName(customerId.trim()), message: message.trim(), history, threadId, cart: Array.isArray(cart) ? cart : undefined, checkout: checkoutReq }, sendEvent);
   } catch (e: any) {
     console.error("[chat/stream]", e);
     sendEvent({ type: "error", message: e?.message ?? String(e) });
@@ -223,6 +247,19 @@ app.post("/api/sandbox/reset", async (_req, res) => {
 
 app.get("/api/events/stream", eventStream);
 
+app.post("/api/agents/restock/run", async (req, res) => {
+  if (rateLimited(`restock:${req.ip}`, 3)) return res.status(429).json({ error: "Too many restock runs. Please wait a minute." });
+  try { res.json(await runRestockAgent("manual")); } catch (e: any) { res.status(500).json({ error: e?.message ?? String(e) }); }
+});
+
+app.get("/api/agents/restock/last", (_req, res) => res.json(lastRestock ?? {}));
+
+app.post("/api/evals/run", async (req, res) => {
+  if (rateLimited(`evals:${req.ip}`, 2, 10 * 60_000)) return res.status(429).json({ error: "The attack suite can run twice every 10 minutes." });
+  res.json(await runEvals());
+});
+app.get("/api/evals", (_req, res) => res.json(evalState));
+
 app.get("/api/policy/limits", async (_req, res) => {
   try { res.json((await currentPolicy()).limits); } catch (e: any) { res.status(500).json({ error: e?.message ?? String(e) }); }
 });
@@ -240,4 +277,5 @@ app.get("/health", (_req, res) => res.json({ ok: true }));
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`[app] NOUMS Kirana & Support UI on http://0.0.0.0:${PORT}`);
   startEventFeed().catch((e) => console.warn("[bouncer] event feed failed:", e?.message));
+  startRestockSchedule();
 });

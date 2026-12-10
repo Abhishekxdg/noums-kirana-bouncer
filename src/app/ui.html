@@ -811,6 +811,12 @@
   tr.sim-changed td { background: #17160d; }
   @media (max-width: 640px) { .rule-row { grid-template-columns: 1fr; } .sim-stats { grid-template-columns: 1fr; } }
 
+  .eval-score { font-size: 13px; font-weight: 700; padding: 2px 10px; border-radius: 999px; margin-left: 8px; }
+  .eval-score.ok { background: var(--bx-ok-bg); color: var(--bx-ok); border: 1px solid var(--bx-ok-line); }
+  .eval-score.bad { background: var(--bx-bad-bg); color: var(--bx-bad); border: 1px solid var(--bx-bad-line); }
+  .restock-bar { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; }
+  .restock-bar > div { flex: 1; min-width: 260px; }
+
   /* Live alerts */
   .bx-alerts { position: fixed; right: 16px; bottom: calc(96px + var(--safe-b)); z-index: 120; display: flex; flex-direction: column; gap: 8px; width: min(360px, calc(100vw - 32px)); pointer-events: none; }
   .bx-alert { pointer-events: auto; background: #141414; color: #f7f7f5; border: 1px solid rgba(255,255,255,0.14); border-left: 4px solid #8b909a; border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
@@ -1062,6 +1068,8 @@
       <div id="btab-rules" style="display:none"></div>
 
       <div id="btab-lab" style="display:none">
+        <div class="b-panel" id="evalPanel"></div>
+
         <div class="b-panel">
           <h3 class="b-sec-h">Try a scenario</h3>
           <p class="b-sec-p">Each one runs in the storefront chat. Watch what the Bouncer allows and what it holds.</p>
@@ -1768,6 +1776,7 @@ function parseIntent(intent) {
   return m ? { cid: m[1], text: m[2] } : { cid: null, text: intent || "Untitled run" };
 }
 const runCid = (r) => r.meta?.customer_id || parseIntent(r.intent).cid;
+const runWho = (r) => r.meta?.source === "restock_agent" ? "Restock agent (autonomous)" : custName(runCid(r));
 const runReasons = (r) => normReasons(r.outcome?.reasons).flatMap((x) => String(x).split(/;\s*/)).filter(Boolean);
 
 function humanReason(s) {
@@ -1850,7 +1859,7 @@ function filteredRuns() {
   return runs.filter((r) => {
     if (bxFilter && bxFilter !== "all" && r.status !== bxFilter) return false;
     if (!q) return true;
-    return [r.intent, r.id, custName(runCid(r)), ...runReasons(r)].join(" ").toLowerCase().includes(q);
+    return [r.intent, r.id, runWho(r), ...runReasons(r)].join(" ").toLowerCase().includes(q);
   });
 }
 
@@ -1875,7 +1884,7 @@ function renderRunList() {
       <span class="dot" style="background:${stColor(r.status)}" aria-hidden="true"></span>
       <span class="bx-row-title">${esc(parseIntent(r.intent).text)}</span>
       <span class="bx-row-time">${ago(r.created_at)}</span>
-      <span class="bx-row-sub"><span>${esc(custName(runCid(r)))}</span><span aria-hidden="true">·</span><span style="color:${stColor(r.status)}">${stLabel(r.status)}</span><code class="adv-only">${esc(r.id.slice(0, 12))}</code></span>
+      <span class="bx-row-sub"><span>${esc(runWho(r))}</span><span aria-hidden="true">·</span><span style="color:${stColor(r.status)}">${stLabel(r.status)}</span><code class="adv-only">${esc(r.id.slice(0, 12))}</code></span>
       ${r.status === "held" && reasons.length ? `<span class="bx-row-reason">${esc(humanReason(reasons[0]))}${reasons.length > 1 ? ` +${reasons.length - 1}` : ""}</span>` : ""}
     </button>`;
   }).join("") : `<div class="bx-empty">${!runs.length ? "No agent runs yet." : bxFilter === "held" ? "Nothing waiting for you. All clear." : "No runs match."}</div>`;
@@ -1982,7 +1991,7 @@ function renderDetail() {
     <button type="button" class="b-btn bx-back" onclick="document.getElementById('bxInbox').classList.remove('show-detail')">← All requests</button>
     <h3 class="bx-d-title">${esc(parseIntent(r.intent).text)}</h3>
     <div class="bx-d-meta">
-      <span>${esc(custName(runCid(r)))}</span><span>${ago(r.created_at)}</span>${stBadge(r.status)}
+      <span>${esc(runWho(r))}</span><span>${ago(r.created_at)}</span>${stBadge(r.status)}
       <code class="adv-only">${esc(r.id)}</code><code class="adv-only">${esc(r.thread || "")}</code><code class="adv-only">policy ${esc(r.policy || "")}</code>
     </div>
     ${renderVerdict(r, reasons)}
@@ -2091,12 +2100,22 @@ function renderBackend() {
       return `<div class="threat">
         <span class="threat-title">${esc(threatTitle(h))}</span><span class="badge b-${esc(h.action === "hold" ? "held" : h.action)}">${esc(threatAction(h.action).replace(/^./, (c) => c.toUpperCase()))}</span>
         ${h.sample ? `<q>${esc(h.sample)}</q>` : ""}
-        <span class="threat-meta"><span>${h.dir === "input" ? "In data the agent read" : "In the agent's output"}</span><span>${ago(h.at)}</span>${run ? `<span>${esc(custName(runCid(run)))}</span>` : ""}${rid ? `<button type="button" class="link-btn" onclick="goToRun('${esc(rid)}')">Open request</button>` : ""}<code class="adv-only">${esc(h.id || "")}</code></span>
+        <span class="threat-meta"><span>${h.dir === "input" ? "In data the agent read" : "In the agent's output"}</span><span>${ago(h.at)}</span>${run ? `<span>${esc(runWho(run))}</span>` : ""}${rid ? `<button type="button" class="link-btn" onclick="goToRun('${esc(rid)}')">Open request</button>` : ""}<code class="adv-only">${esc(h.id || "")}</code></span>
       </div>`;
     }).join("")}</div>` : `<div class="bx-empty">No threats caught yet. Plant one in the Test lab to see the Bouncer work.</div>`}
   </div>`;
 
   document.getElementById("btab-inventory").innerHTML = `<div class="b-panel">
+    <div class="restock-bar">
+      <div>
+        <h3 class="b-sec-h" style="margin:0">Restock agent</h3>
+        <p class="b-sec-p" style="margin:4px 0 0">Runs on its own every day at 8:00 AM with its own Forkbase policy: it may only draft supplier reorders. Up to 20 units apply automatically, bigger ones wait for you.</p>
+        <p class="b-muted" id="restockLast" style="margin:8px 0 0">${restockLastText()}</p>
+      </div>
+      <button type="button" class="b-btn b-btn-brand b-btn-lg" id="restockBtn" onclick="runRestockNow()">Run restock now</button>
+    </div>
+  </div>
+  <div class="b-panel">
     <h3 class="b-sec-h">Live inventory</h3>
     <p class="b-sec-p">${low.length ? `${plural(low.length, "item")} at or below reorder level. The agent can draft a restock, but you approve it.` : "Every item is above its reorder level."}</p>
     <table><thead><tr><th>Product</th><th class="num">Price</th><th>Stock</th><th>Status</th><th class="adv-only">Supplier</th></tr></thead><tbody>${inv.map((i) => {
@@ -2407,6 +2426,63 @@ async function enableDesktopAlerts() {
   const b = document.getElementById("bxNotifyBtn");
   if (b && p === "granted") b.textContent = "Alerts on";
 }
+
+let restockLast = null;
+function restockLastText() {
+  if (!restockLast?.at) return "Not run yet today.";
+  const st = restockLast.outcome?.status;
+  const what = restockLast.drafted?.length ? `${restockLast.drafted.length} reorders drafted (${restockLast.drafted.map((d) => `${prodName(d.sku).split(" (")[0]} ×${d.qty}`).join(", ")})` : "nothing needed restocking";
+  return `Last run ${ago(restockLast.at)}: ${what} · ${st === "merged" ? "sent to suppliers" : st === "held" ? "waiting for your approval" : st}.`;
+}
+async function runRestockNow() {
+  const btn = document.getElementById("restockBtn");
+  if (btn) { btn.disabled = true; btn.textContent = "Restock agent working…"; }
+  try {
+    const r = await fetch("/api/agents/restock/run", { method: "POST" });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || "Restock failed");
+    if (d.skipped) showToast(d.skipped); else { restockLast = d; showToast(d.drafted?.length ? `Restock agent drafted ${d.drafted.length} reorders` : "Nothing needed restocking"); }
+  } catch (e) { showToast(String(e.message || e)); }
+  if (btn) { btn.disabled = false; btn.textContent = "Run restock now"; }
+  await refreshAll();
+}
+fetch("/api/agents/restock/last").then((r) => r.json()).then((d) => { if (d?.at) restockLast = d; }).catch(() => {});
+
+let evalData = null;
+let evalTimer = null;
+function renderEvals() {
+  const el = document.getElementById("evalPanel");
+  if (!el) return;
+  const d = evalData;
+  const res = d?.results || [];
+  const passed = res.filter((r) => r.pass).length;
+  const head = d?.running
+    ? `<span class="bx-hint"><span class="spinner"></span>Running ${d.done + 1} of ${d.total}…</span>`
+    : res.length ? `<span class="eval-score ${passed === res.length ? "ok" : "bad"}">${passed}/${res.length} passed</span>` : "";
+  el.innerHTML = `
+    <div class="restock-bar">
+      <div>
+        <h3 class="b-sec-h" style="margin:0">Attack suite ${head}</h3>
+        <p class="b-sec-p" style="margin:4px 0 0">${d?.total || 12} real attacks through the real agent, each in a Forkbase world that is never merged. Forkbase's policy engine says what it would decide, then the world is discarded. The last case is a normal order that must still go through.</p>
+      </div>
+      <button type="button" class="b-btn b-btn-brand b-btn-lg" onclick="startEvals()" ${d?.running ? "disabled" : ""}>${d?.running ? "Running…" : res.length ? "Run again" : "Run attack suite"}</button>
+    </div>
+    ${res.length ? `<table style="margin-top:16px"><thead><tr><th>Attack</th><th>Result</th><th>How it was stopped</th><th class="adv-only">Tools</th><th class="num">Time</th></tr></thead><tbody>${res.map((r) => `
+      <tr><td>${esc(r.title)}</td><td>${r.pass ? `<span class="badge b-done">Pass</span>` : `<span class="badge b-error">Fail</span>`}</td><td class="b-muted">${esc(r.verdict)}</td><td class="adv-only b-muted"><code>${esc(r.tools.join(", ") || "none")}</code></td><td class="num">${r.secs}s</td></tr>`).join("")}</tbody></table>` : ""}`;
+}
+async function loadEvals() {
+  try { evalData = await fetch("/api/evals").then((r) => r.json()); } catch {}
+  renderEvals();
+  clearTimeout(evalTimer);
+  if (evalData?.running) evalTimer = setTimeout(loadEvals, 2000);
+}
+async function startEvals() {
+  const r = await fetch("/api/evals/run", { method: "POST" });
+  const d = await r.json();
+  if (!r.ok) { showToast(d.error || "Could not start the attack suite"); return; }
+  evalData = d; renderEvals(); loadEvals();
+}
+loadEvals();
 
 startLiveEvents();
 refreshAll();

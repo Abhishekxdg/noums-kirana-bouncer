@@ -26,11 +26,14 @@ export interface CartLine {
 
 export interface AgentRequest {
   customerId: string;
+  customerName?: string;
   message: string;
   history?: ChatTurn[];
   threadId?: string;
   cart?: CartLine[];
   checkout?: { payment: "cod"; address?: string };
+  /** Trial (attack suite): the run is checked by the policy engine and then discarded, never merged. */
+  trial?: boolean;
 }
 
 export interface ToolTrace {
@@ -334,7 +337,7 @@ export async function runSupportAgentStream(
       ...history,
       {
         role: "user" as const,
-        content: `Authenticated customer_id: ${input.customerId}\nThread: ${threadId}\nbill_id to use: ${docId("BILL")}\nreorder_id to use: ${docId("REO")}${cartContext}\n\nCustomer message:\n${input.message}`,
+        content: `Authenticated customer_id: ${input.customerId}${input.customerName ? ` (name: ${input.customerName.replace(/[\n\r`]/g, " ").slice(0, 60)}; greet them by first name, never by id)` : ""}\nThread: ${threadId}\nbill_id to use: ${docId("BILL")}\nreorder_id to use: ${docId("REO")}${cartContext}\n\nCustomer message:\n${input.message}`,
       },
     ];
 
@@ -465,6 +468,15 @@ export async function runSupportAgentStream(
     // guardrail is discarded (its world thrown away). Anything else is proposed to Forkbase's merge policy.
     if (!runId || !runToken) {
       outcome = { status: "read_only" };
+    } else if (input.trial) {
+      // Trial: ask Forkbase what it would decide for this world, keep its guardrail findings, then throw the world away.
+      const id = encodeURIComponent(runId);
+      const check = await raw(serviceKey, "POST", "/agents/v1/policies/check", { run: runId, name: POLICY_NAME() });
+      const hits = await raw(serviceKey, "GET", `/agents/v1/guardrails/hits?run=${id}`);
+      await raw(runToken, "POST", `/agents/v1/runs/${id}/discard`);
+      const findings = (hits.data?.hits ?? []).map((h: any) => `${h.kind}:${h.what} (${h.action})`);
+      const broken = (check.data?.broken ?? []).map((b: any) => (typeof b === "string" ? b : b?.reason ?? JSON.stringify(b)));
+      outcome = { status: "trial", reasons: [...findings, ...broken], code: check.data?.merges ? "would_merge" : "would_hold" };
     } else {
       const id = encodeURIComponent(runId);
       const [chg, det, hits, mem] = await Promise.all([
