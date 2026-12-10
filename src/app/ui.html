@@ -495,6 +495,16 @@
   .genui-bill-total { display: flex; justify-content: space-between; font-weight: 800; font-size: 15.5px; padding-top: 8px; }
 
   .genui-notice { padding: 9px 13px; border-radius: 10px; font-size: 12.5px; font-weight: 500; }
+  .genui-checkout { width: min(420px, 100%); }
+  .co-pay { font-size: 12px; font-weight: 700; color: var(--ink); background: var(--amber-soft); border: 1px solid var(--amber-border); padding: 2px 8px; border-radius: 999px; }
+  .co-addr { font-size: 12.5px; color: var(--ink-2); margin-top: 10px; }
+  .co-actions { display: flex; gap: 8px; margin-top: 12px; align-items: center; }
+  .co-actions .checkout-btn { flex: 1; }
+  .co-actions .ord-help { height: 44px; }
+  .co-state { margin-top: 12px; font-size: 13px; font-weight: 600; color: var(--ink-2); display: flex; align-items: center; }
+  .co-state.ok { color: var(--green); }
+  .co-state.hold { color: var(--amber); }
+  .co-added .link-btn { color: var(--green); font-weight: 700; }
   .gn-hold { background: var(--amber-soft); border: 1px solid var(--amber-border); color: var(--amber); }
   .gn-ok { background: var(--green-soft); border: 1px solid var(--green-border); color: var(--green); }
 
@@ -1321,17 +1331,70 @@ function renderCart() {
 }
 
 function checkoutCartWithAI() {
+  if (!cartLines().length) return;
+  toggleCart(false);
+  switchView("store");
+  expandChat(true);
+  showCheckoutCard();
+}
+
+function cartLines() {
   const inv = overview?.sandbox?.inventory || [];
-  const list = Object.entries(cart).map(([sku, qty]) => {
+  return Object.entries(cart).map(([sku, qty]) => {
     const it = inv.find((x) => x.sku === sku);
-    return it ? `${qty} ${it.name} (${sku})` : null;
-  }).filter(Boolean).join(", ");
-  if (!list) return;
-  cart = {};
+    return it ? { sku, name: it.name, qty, price_inr: it.price_inr } : null;
+  }).filter(Boolean);
+}
+
+function showCheckoutCard() {
+  const items = cartLines();
+  if (!items.length) return;
+  const total = items.reduce((t, l) => t + l.qty * l.price_inr, 0);
+  chatMsgs.push({ role: "assistant", content: "", local: true, cards: [{ type: "checkout", data: { items, total, address: DELIVERY_ADDRESS, state: "open" } }] });
+  renderChat();
+}
+
+function confirmCheckout(msgIdx) {
+  const card = chatMsgs[msgIdx]?.cards?.find((c) => c.type === "checkout");
+  if (!card || card.data.state !== "open" || sending) return;
+  card.data.state = "placing";
+  const list = card.data.items.map((l) => `${l.qty}× ${l.name} (${l.sku})`).join(", ");
+  renderChat();
+  sendChat({ text: `Confirm my order (Cash on delivery): ${list}`, checkout: { payment: "cod", address: card.data.address }, card });
+}
+
+function editCheckout(msgIdx) {
+  const card = chatMsgs[msgIdx]?.cards?.find((c) => c.type === "checkout");
+  if (card && card.data.state === "open") card.data.state = "edited";
+  renderChat();
+  toggleCart(true);
+}
+
+function finishCheckout(card, status) {
+  if (card) card.data.state = status === "merged" ? "placed" : status === "held" ? "held" : "failed";
+  if (status === "merged") {
+    cart = {};
+    renderCart();
+    renderCatalog();
+    showToast(`Order placed. Pay ₹${card?.data.total ?? ""} cash on delivery.`);
+  } else if (status === "held") {
+    showToast("Your order is waiting for the store owner. Your cart is kept.");
+  }
+}
+
+function applyCartAdds(items, aiMsg) {
+  const inv = overview?.sandbox?.inventory || [];
+  const added = [];
+  for (const { sku, qty } of items || []) {
+    const it = inv.find((x) => x.sku === sku);
+    if (!it || it.stock <= 0) continue;
+    const next = Math.min((cart[sku] || 0) + qty, it.stock);
+    if (next > (cart[sku] || 0)) { added.push(`${next - (cart[sku] || 0)}× ${it.name}`); cart[sku] = next; }
+  }
+  if (!added.length) return;
   renderCart();
   renderCatalog();
-  toggleCart(false);
-  launchChat(`Please place my order and generate the bill for: ${list}`);
+  aiMsg.cards.push({ type: "cartadd", data: { lines: added } });
 }
 
 function renderCategories() {
@@ -1423,6 +1486,28 @@ function renderGenUICards(cards) {
         </div>`;
       }).join("")}</div>`;
     }
+    if (c.type === "checkout") {
+      const d = c.data;
+      const idx = chatMsgs.findIndex((m) => m.cards?.includes(c));
+      const state = {
+        open: `<div class="co-actions"><button type="button" class="checkout-btn" onclick="confirmCheckout(${idx})">Confirm order · ₹${d.total}</button><button type="button" class="ord-help" onclick="editCheckout(${idx})">Edit cart</button></div>`,
+        placing: `<div class="co-state"><span class="spinner"></span>Placing your order…</div>`,
+        placed: `<div class="co-state ok">Order placed · pay ₹${d.total} cash on delivery</div>`,
+        held: `<div class="co-state hold">Waiting for the store owner to approve. Nothing is charged yet.</div>`,
+        failed: `<div class="co-state hold">Couldn't place the order. Your cart is kept.</div>`,
+        edited: `<div class="co-state">Edit your cart, then tap Checkout again.</div>`,
+      }[d.state] || "";
+      return `<div class="genui-bill genui-checkout">
+        <div class="genui-bill-head"><span>Confirm your order</span><span class="co-pay">Cash on delivery</span></div>
+        ${d.items.map((l) => `<div class="genui-bill-line"><span>${l.qty}× ${esc(l.name)}</span><span class="num">₹${l.qty * l.price_inr}</span></div>`).join("")}
+        <div class="genui-bill-total"><span>To pay at the door</span><span class="num">₹${d.total}</span></div>
+        <div class="co-addr">Deliver to <strong>${esc(d.address)}</strong> · free 8-min delivery</div>
+        ${state}
+      </div>`;
+    }
+    if (c.type === "cartadd") {
+      return `<div class="genui-notice gn-ok co-added">Added to your cart: ${esc(c.data.lines.join(", "))}. <button type="button" class="link-btn" onclick="showCheckoutCard()">Checkout</button></div>`;
+    }
     if (c.type === "bill" && c.data?.bill) {
       const b = c.data.bill;
       return `<div class="genui-bill">
@@ -1455,6 +1540,7 @@ function renderChat() {
       : !m.streaming && m.status === "merged" && m.hasRefund
         ? `<div class="genui-notice gn-ok">Refund confirmed and processed to original payment method.</div>`
         : "";
+    if (m.local) return `<div class="c-msg ai">${renderGenUICards(m.cards)}</div>`;
     return `<div class="c-msg ai">${renderGenUICards(m.cards)}<div class="c-bubble-ai">${body}</div>${notice}</div>`;
   }).join("");
   box.scrollTop = box.scrollHeight;
@@ -1467,13 +1553,24 @@ function renderChat() {
   ].map(([lbl, p]) => `<button type="button" class="sugg-chip" onclick="launchChat('${esc(p)}')">${esc(lbl)}</button>`).join("");
 }
 
-async function sendChat() {
+const CHECKOUT_RE = /\b(check\s?out|place (my )?order|bill (kar|bana)|order (kar|place|confirm)|confirm (my )?order|buy (it|these|all|now))\b/i;
+const DELIVERY_ADDRESS = "HOME · Koramangala 4th Block, Bengaluru";
+
+async function sendChat(opts = {}) {
   if (sending) return;
   const inp = document.getElementById("chatInput");
-  const text = inp.value.trim();
+  const text = (opts.text ?? inp.value).trim();
   if (!text) return;
   expandChat(true);
   const customerId = document.getElementById("customer").value;
+
+  // "checkout" with items in the cart: confirm first (nothing is written until Confirm).
+  if (!opts.checkout && cartLines().length && CHECKOUT_RE.test(text)) {
+    chatMsgs.push({ role: "user", content: text });
+    inp.value = "";
+    showCheckoutCard();
+    return;
+  }
 
   const history = chatMsgs.filter((m) => !m.streaming && m.content).map((m) => ({ role: m.role, content: m.content }));
   chatMsgs.push({ role: "user", content: text });
@@ -1488,7 +1585,7 @@ async function sendChat() {
   try {
     const res = await fetch("/api/chat/stream", {
       method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ customerId, message: text, history, threadId }),
+      body: JSON.stringify({ customerId, message: text, history, threadId, cart: cartLines(), checkout: opts.checkout }),
     });
     if (!res.ok || !res.body) throw new Error("Unable to reach assistant.");
     const reader = res.body.getReader();
@@ -1515,6 +1612,7 @@ async function sendChat() {
           }
         } else if (ev.type === "text-delta") aiMsg.content += ev.delta;
         else if (ev.type === "text-reset") { aiMsg.content = ""; aiMsg.statusText = "Retrying…"; }
+        else if (ev.type === "cart-add") applyCartAdds(ev.items, aiMsg);
         else if (ev.type === "error") aiMsg.content = "We couldn't complete that automatically. Please try again.";
         else if (ev.type === "done") {
           const r = ev.result;
@@ -1524,6 +1622,7 @@ async function sendChat() {
           aiMsg.runId = r.run?.id || r.runId;
           aiMsg.hasRefund = (r.trace || []).some((t) => t.tool === "billing__create_refund" && t.ok);
           aiMsg.streaming = false;
+          if (opts.checkout) finishCheckout(opts.card, aiMsg.status);
         }
         renderChat();
       }

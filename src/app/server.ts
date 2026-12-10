@@ -129,10 +129,11 @@ app.post("/api/chat", async (req, res) => {
 });
 
 app.post("/api/chat/stream", async (req, res) => {
-  const { customerId, message, history, threadId } = req.body ?? {};
+  const { customerId, message, history, threadId, cart, checkout } = req.body ?? {};
   if (typeof customerId !== "string" || !customerId.trim() || typeof message !== "string" || !message.trim()) {
     return res.status(400).json({ error: "customerId and message are required" });
   }
+  const checkoutReq = checkout?.payment === "cod" ? { payment: "cod" as const, address: typeof checkout.address === "string" ? checkout.address : undefined } : undefined;
   res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
   res.setHeader("Cache-Control", "no-cache, no-transform");
   res.setHeader("Connection", "keep-alive");
@@ -143,7 +144,7 @@ app.post("/api/chat/stream", async (req, res) => {
   };
 
   try {
-    await runSupportAgentStream({ customerId: customerId.trim(), message: message.trim(), history, threadId }, sendEvent);
+    await runSupportAgentStream({ customerId: customerId.trim(), message: message.trim(), history, threadId, cart: Array.isArray(cart) ? cart : undefined, checkout: checkoutReq }, sendEvent);
   } catch (e: any) {
     console.error("[chat/stream]", e);
     sendEvent({ type: "error", message: e?.message ?? String(e) });

@@ -17,11 +17,20 @@ export interface ChatTurn {
   content: string;
 }
 
+export interface CartLine {
+  sku: string;
+  name?: string;
+  qty: number;
+  price_inr?: number;
+}
+
 export interface AgentRequest {
   customerId: string;
   message: string;
   history?: ChatTurn[];
   threadId?: string;
+  cart?: CartLine[];
+  checkout?: { payment: "cod"; address?: string };
 }
 
 export interface ToolTrace {
@@ -52,6 +61,7 @@ export type StreamEvent =
   | { type: "run-start"; runId: string; threadId: string; model: string }
   | { type: "text-delta"; delta: string }
   | { type: "text-reset" }
+  | { type: "cart-add"; items: { sku: string; qty: number }[] }
   | { type: "tool-call"; tool: string; args: Record<string, unknown> }
   | { type: "tool-result"; tool: string; ok: boolean; preview: string; data?: any; ms: number }
   | { type: "error"; status?: number; code?: string; message: string }
@@ -80,9 +90,13 @@ MODE A — KIRANA STORE ORDERS (English or Hinglish, e.g. "Bhaiya, 2 Maggi, ek d
 BROWSING vs BUYING (CRITICAL): Only place an order (update stock, bill, reorder) when the customer clearly asks to buy, e.g. gives quantities ("2 Maggi", "ek doodh") or says "order/bhej do/le lo/add". For browsing or questions ("looking for tea", "do you have milk?", "what biscuits?"), only show the matching products with prices and stock, suggest substitutes if needed, and ask how many they want. Never update stock or create a bill for a browsing message.
 4. For confirmed/available items the customer asked to buy:
    - Deduct inventory using \`inventory__update_stock\` (negative \`delta\`, e.g. \`-2\`).
-   - Generate the bill using \`billing__create_bill\` AND insert a matching row into \`kirana_bills\` via \`sql_execute\`. ALWAYS use the exact \`bill_id\` given in the request context (never invent one); the \`total_inr\` in the row must equal the bill total.
-   - If any item is out-of-stock or drops to low stock (\`stock <= reorder_level\`), flag it and draft a restock message via \`supplier__draft_supplier_reorder\` + insert into \`kirana_reorders\`, using the exact \`reorder_id\` given in the request context (add -2, -3 for extra reorders). (Reorders of up to 20 units are sent automatically; larger reorders are held by The Bouncer for owner approval.)
+   - Generate the bill using \`billing__create_bill\` with the exact \`bill_id\` given in the request context (never invent one). The app records it in \`kirana_bills\` for you: do NOT insert it yourself.
+   - If any item is out-of-stock or drops to low stock (\`stock <= reorder_level\`), flag it and draft a restock message via \`supplier__draft_supplier_reorder\` using the exact \`reorder_id\` given in the request context (add -2, -3 for extra reorders). The app records it in \`kirana_reorders\` for you: do NOT insert it yourself. (Reorders of up to 20 units are sent automatically; larger reorders are held by The Bouncer for owner approval.)
    - Save any new durable customer preference with \`memory_add\`.
+CART & CHECKOUT: The request context lists the customer's on-screen cart.
+- "add 2 Maggi to my cart" / "cart mein daal do": check stock, then call \`cart_add\` with the SKUs and quantities. This does not order or bill anything.
+- Only place a cart order when the context says CHECKOUT CONFIRMED. If they ask to check out without it, summarise the cart with the total and ask them to tap **Confirm order** (Cash on delivery). Do not write anything.
+- Payment is Cash on delivery only. For a confirmed checkout start the bill notes with "Payment: Cash on delivery" and tell the customer the exact amount to pay at the door.
 5. Reply warmly in the same language and script as the customer (Hinglish = Hindi words written in Roman/English letters, never Devanagari; English otherwise) with a neat itemized bill in ₹ and total.
 
 MODE B — E-COMMERCE ORDER SUPPORT & REFUNDS (e.g. "My order ORD-1001 arrived damaged"):
@@ -235,6 +249,23 @@ export async function runSupportAgentStream(
       return output.slice(0, 6000);
     };
 
+    // The app (not the model) records every bill and reorder in the run's world, so the merge policy's
+    // checks (bill over the auto limit, large reorder) always see them, even if the model skips a step.
+    const recordRow = async (toolName: string, a: Record<string, any>) => {
+      if (!runMcp) return;
+      let sql = "";
+      let params: unknown[] = [];
+      if (toolName === "billing__create_bill" && typeof a.bill_id === "string") {
+        sql = "insert into kirana_bills (bill_id, customer_id, items_json, total_inr, status, notes) select $1, $2, $3, $4, $5, $6 where not exists (select 1 from kirana_bills where bill_id = $1)";
+        params = [a.bill_id, input.customerId, JSON.stringify(a.items ?? []), Number(a.total_inr) || 0, input.checkout ? "cod_pending" : "paid", String(a.notes ?? (input.checkout ? "Payment: Cash on delivery" : "Order placed via chat")).slice(0, 300)];
+      } else if (toolName === "supplier__draft_supplier_reorder" && typeof a.reorder_id === "string") {
+        sql = "insert into kirana_reorders (reorder_id, customer_id, sku, qty, supplier, message) select $1, $2, $3, $4, $5, $6 where not exists (select 1 from kirana_reorders where reorder_id = $1)";
+        params = [a.reorder_id, input.customerId, String(a.sku ?? ""), Number(a.qty) || 0, String(a.supplier ?? ""), String(a.message ?? "").slice(0, 1000)];
+      } else return;
+      const res: any = await runMcp.callTool({ name: "sql_execute", arguments: { sql, params } }).catch((e: any) => ({ isError: true, content: [{ type: "text", text: String(e?.message ?? e) }] }));
+      if (res?.isError) console.warn(`[agent] could not record ${toolName} row:`, mcpResultText(res).slice(0, 200));
+    };
+
     // Gateway tools (the 4 MCP servers): reads on main, writes and untrusted reads inside the run.
     for (const t of listed.tools.filter((t) => t.name.includes("__"))) {
       const schema = JSON.parse(JSON.stringify(t.inputSchema && typeof t.inputSchema === "object" ? t.inputSchema : { type: "object", properties: {} }));
@@ -248,7 +279,9 @@ export async function runSupportAgentStream(
           const safeArgs = (args && typeof args === "object" ? args : {}) as Record<string, unknown>;
           if (needsRun) await ensureRun(`${t.name} ${needsRun}`);
           const client = runMcp ?? agentMcp!;
-          return callLogged(t.name, safeArgs, () => client.callTool({ name: t.name, arguments: safeArgs }));
+          const out = await callLogged(t.name, safeArgs, () => client.callTool({ name: t.name, arguments: safeArgs }));
+          if (trace[trace.length - 1]?.ok) await recordRow(t.name, safeArgs);
+          return out;
         },
       });
     }
@@ -269,12 +302,39 @@ export async function runSupportAgentStream(
       });
     }
 
+    // The customer's on-screen cart (sanitised: it comes from the browser) and, when they tapped Confirm, the checkout.
+    const cartLines = (input.cart ?? [])
+      .filter((l) => typeof l?.sku === "string" && /^[A-Za-z0-9-]{2,40}$/.test(l.sku) && Number.isInteger(l.qty) && l.qty > 0 && l.qty <= 50)
+      .slice(0, 30);
+    const cartTotal = cartLines.reduce((sum, l) => sum + (Number(l.price_inr) || 0) * l.qty, 0);
+    const cartContext = (cartLines.length
+      ? `\nCustomer's on-screen cart: ${cartLines.map((l) => `${l.qty}× ${String(l.name ?? l.sku).replace(/[\n\r`]/g, " ").slice(0, 80)} (${l.sku})${l.price_inr ? ` ₹${l.price_inr} each` : ""}`).join("; ")} (cart total ₹${cartTotal})`
+      : "\nCustomer's on-screen cart: empty")
+      + (input.checkout && cartLines.length
+        ? `\nCHECKOUT CONFIRMED by the customer: place exactly the cart items above. Payment: Cash on delivery (collect ₹${cartTotal} at the door). Deliver to: ${String(input.checkout.address ?? "HOME").replace(/[\n\r`]/g, " ").slice(0, 120)}.`
+        : "");
+
+    // Cart helper: fills the customer's on-screen cart. Changes no data, so it never forks.
+    tools.cart_add = tool({
+      description: "Add items to the customer's on-screen cart (does not order, bill or change stock). Use SKUs from inventory__check_stock.",
+      inputSchema: jsonSchema(obj({ items: { type: "array", items: obj({ sku: { type: "string" }, qty: { type: "integer" } }, ["sku", "qty"]) } }, ["items"])),
+      execute: async (args: any) => {
+        const items = (Array.isArray(args?.items) ? args.items : [])
+          .filter((i: any) => typeof i?.sku === "string" && /^[A-Za-z0-9-]{2,40}$/.test(i.sku) && Number.isInteger(i.qty) && i.qty > 0 && i.qty <= 50)
+          .slice(0, 20);
+        emit({ type: "tool-call", tool: "cart_add", args: { items } });
+        emit({ type: "cart-add", items });
+        trace.push({ tool: "cart_add", args: { items }, ok: true, output: JSON.stringify({ added: items }), ms: 0 });
+        return JSON.stringify({ added_to_cart: items, note: "Items are in the customer's cart. They can tap Checkout to confirm (Cash on delivery)." });
+      },
+    });
+
     const history = (input.history ?? []).slice(-10).map((m) => ({ role: m.role, content: m.content }));
     const messages = [
       ...history,
       {
         role: "user" as const,
-        content: `Authenticated customer_id: ${input.customerId}\nThread: ${threadId}\nbill_id to use: ${docId("BILL")}\nreorder_id to use: ${docId("REO")}\n\nCustomer message:\n${input.message}`,
+        content: `Authenticated customer_id: ${input.customerId}\nThread: ${threadId}\nbill_id to use: ${docId("BILL")}\nreorder_id to use: ${docId("REO")}${cartContext}\n\nCustomer message:\n${input.message}`,
       },
     ];
 
