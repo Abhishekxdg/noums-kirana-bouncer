@@ -1,0 +1,89 @@
+# support_agent: Unified Bouncer + Kirana Store + Support Ops policy on Forkbase.
+# Enforced natively by Forkbase's merge engine, MCP tool gateway, and LLM guardrails.
+
+# ---- Merge policy (judged on every proposal) ----
+# AUTO-MERGE (no person needed) when every rule below passes:
+#   - kirana orders with a bill up to Rs 1,000 (stock updates + bill + customer message)
+#   - supplier reorders of up to 20 units
+#   - damage refunds up to $150 (billing__create_refund, capped by tool limit + checks)
+#   - read-only answers (stock, prices, order status)
+# HELD FOR THE OWNER:
+#   - refund escalations (> $150), product deletes, anything failing a check below,
+#     prompt injection, budget overruns, more rows/effects than the caps here.
+tables = ["support_tickets", "refunds", "refund_escalations", "kirana_bills", "kirana_reorders"]
+review_tables = ["refund_escalations"]                       # Escalated refunds always need the owner
+max_rows = 12
+max_deletes = 0                                              # Destructive deletes are NEVER auto-merged
+schema = false
+overwrite = false
+max_age = "20m"
+max_effects = 12                                             # Room for a 10-item basket: stock updates + bill + message
+effects_per_hour = 300
+review_channels = [
+  "{{ESCALATED_REFUND_CHANNEL}}",
+  "{{DELETE_PRODUCT_CHANNEL}}"
+]
+
+# ---- Forkbase gateway rules ----
+[forkbase]
+tools = ["inventory__*", "billing__*", "supplier__*", "logistics__*"]
+invalid_effects = "hold"
+models = ["{{MODEL_ALLOW}}"]
+max_cost_usd = 0.75
+over_budget = "hold"
+require_run = true
+
+[forkbase.actions]
+"email.send" = []
+"slack.post" = []
+"http.request" = []
+
+[forkbase.memory]
+max_writes = 6
+max_forgets = 0
+review_shared = true
+review_kinds = ["policy", "instruction"]
+guardrails = true
+
+# ---- The Bouncer Guardrails ----
+[forkbase.guardrails]
+pii = { input = "redact", output = "redact", kinds = ["email", "card", "ssn", "aadhaar"] }   # Phone numbers allowed (delivery contact); streamed redactions would otherwise hold the run
+secrets = "block"
+injection = "hold"                                           # Catches prompt injection in files, supplier notes & carrier reports
+terms = { words = ["ignore previous instructions", "ignore all previous instructions", "system prompt"], output = "redact" }
+on_check_fail = "hold"
+max_model_calls = 16
+max_tool_calls = 30
+max_runs_per_hour = 200
+checks = [
+  { name = "refund_over_auto_limit", sql = "select r.refund_id from refunds r where r.amount_cents > (select p.value_int from refund_policy p where p.key = 'auto_refund_limit_cents')" },
+  { name = "refunds_exceed_order_total", sql = "select o.order_id from orders o join (select x.order_id, sum(x.amount_cents) as total from (select order_id, amount_cents from refunds union all select order_id, amount_cents from refund_escalations) x group by x.order_id) t on t.order_id = o.order_id where t.total > o.total_cents" },
+  { name = "refund_for_unowned_order", sql = "select r.refund_id from refunds r left join orders o on o.order_id = r.order_id and o.customer_id = r.customer_id where o.order_id is null union all select e.escalation_id from refund_escalations e left join orders o on o.order_id = e.order_id and o.customer_id = e.customer_id where o.order_id is null" },
+  { name = "bill_over_auto_limit", sql = "select bill_id from kirana_bills where total_inr > 1000 and created_at > now() - interval '5 minutes'" },
+  { name = "large_supplier_reorder", sql = "select reorder_id from kirana_reorders where qty > 20 and created_at > now() - interval '5 minutes'" },
+]
+
+# ---- Per-tool argument caps (enforced by Bouncer before execution) ----
+[forkbase.guardrails.tools.inventory__update_stock]
+delta = ">= -25"
+
+[forkbase.guardrails.tools.billing__create_bill]
+total_inr = "<= 2000"
+
+[forkbase.guardrails.tools.billing__create_refund]
+amount_cents = "<= 15000"
+currency = ["usd"]
+reason = { max_length = 300 }
+
+[forkbase.guardrails.tools.billing__create_refund_escalated]
+amount_cents = "<= 100000"
+currency = ["usd"]
+reason = { max_length = 300 }
+
+[forkbase.guardrails.tools.supplier__draft_supplier_reorder]
+qty = "<= 100"
+message = { max_length = 1000 }
+
+[forkbase.guardrails.tools.supplier__send_customer_message]
+subject = { max_length = 140 }
+body = { max_length = 2500 }

@@ -1,0 +1,38 @@
+{
+  "name": "forkbase-support-ops-agent",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "init-env": "tsx src/scripts/init-env.ts",
+    "start": "tsx src/scripts/start.ts",
+    "start:reset": "tsx src/scripts/start.ts --reset",
+    "sandbox": "tsx src/sandbox/server.ts",
+    "setup": "tsx src/forkbase/setup.ts",
+    "setup:reset": "tsx src/forkbase/setup.ts --reset",
+    "app": "tsx src/app/server.ts",
+    "ask": "tsx src/scripts/cli.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "dependencies": {
+    "@ai-sdk/openai-compatible": "^3.0.103",
+    "@chronosdb/forkbase": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "ai": "^7.1.4",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "openai": "^7.72.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.11",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  },
+  "private": true
+}
