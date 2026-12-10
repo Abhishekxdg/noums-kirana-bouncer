@@ -51,6 +51,7 @@ export interface AgentResult {
 export type StreamEvent =
   | { type: "run-start"; runId: string; threadId: string; model: string }
   | { type: "text-delta"; delta: string }
+  | { type: "text-reset" }
   | { type: "tool-call"; tool: string; args: Record<string, unknown> }
   | { type: "tool-result"; tool: string; ok: boolean; preview: string; data?: any; ms: number }
   | { type: "error"; status?: number; code?: string; message: string }
@@ -219,45 +220,90 @@ export async function runSupportAgentStream(
     ];
 
     let streamRef: ReturnType<typeof streamText> | null = null;
-    try {
-      const stream = streamText({
-        model: provider.chatModel(MODEL()),
-        system: SYSTEM_PROMPT,
-        messages,
-        tools,
-        stopWhen: stepCountIs(12),
-        temperature: 0.1,
-        maxOutputTokens: 4096,
-      });
+    // The model host occasionally returns a malformed tool call ("output_parse_failed"). That is a model glitch, not a
+    // Forkbase refusal, so try again: from scratch if nothing was written yet, else finish with a text-only turn.
+    const isParseGlitch = (code: string, message: string) =>
+      /output_parse_failed|tool_use_failed|failed_generation|Parsing failed/i.test(`${code} ${message}`);
+    const WRITE_TOOL = /update_stock|create_bill|create_refund|draft_supplier_reorder|send_customer_message|delete_product|sql_execute|memory_add/;
+    let parseGlitch = false;
 
-      streamRef = stream;
-      for await (const part of stream.fullStream) {
-        if (part.type === "text-delta") {
-          reply += part.text;
-          emit({ type: "text-delta", delta: part.text });
-        } else if (part.type === "error") {
-          const err: any = part.error;
-          const status = err?.statusCode ?? err?.status ?? 500;
-          const code = err?.data?.error?.code ?? err?.code ?? "llm_error";
-          const message = err?.data?.error?.message ?? err?.message ?? String(err);
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      parseGlitch = false;
+      reply = "";
+      try {
+        const stream = streamText({
+          model: provider.chatModel(MODEL()),
+          system: SYSTEM_PROMPT,
+          messages,
+          tools,
+          stopWhen: stepCountIs(12),
+          temperature: 0.1,
+          maxOutputTokens: 4096,
+        });
+        streamRef = stream;
+        for await (const part of stream.fullStream) {
+          if (part.type === "text-delta") {
+            reply += part.text;
+            emit({ type: "text-delta", delta: part.text });
+          } else if (part.type === "error") {
+            const err: any = part.error;
+            const status = err?.statusCode ?? err?.status ?? 500;
+            const code = err?.data?.error?.code ?? err?.code ?? "llm_error";
+            const message = err?.data?.error?.message ?? err?.message ?? String(err);
+            if (isParseGlitch(String(code), String(message))) { parseGlitch = true; break; }
+            blocked = { status, code, message };
+            reply = `Request halted by Forkbase gateway (${status} ${code}): ${message}`;
+            emit({ type: "error", status, code, message });
+            await raw(runToken, "POST", `/agents/v1/runs/${encodeURIComponent(runId)}/ledger`, {
+              kind: "note",
+              summary: `Model call refused: ${status} ${code}`,
+              ok: false,
+              detail: { status, code, message: message.slice(0, 500) },
+            }).catch(() => {});
+          }
+        }
+      } catch (err: any) {
+        const status = err?.statusCode ?? err?.status ?? 500;
+        const code = err?.data?.error?.code ?? err?.code ?? "llm_error";
+        const message = err?.data?.error?.message ?? err?.message ?? String(err);
+        if (isParseGlitch(String(code), String(message))) {
+          parseGlitch = true;
+        } else {
           blocked = { status, code, message };
           reply = `Request halted by Forkbase gateway (${status} ${code}): ${message}`;
           emit({ type: "error", status, code, message });
-          await raw(runToken, "POST", `/agents/v1/runs/${encodeURIComponent(runId)}/ledger`, {
-            kind: "note",
-            summary: `Model call refused: ${status} ${code}`,
-            ok: false,
-            detail: { status, code, message: message.slice(0, 500) },
-          }).catch(() => {});
         }
       }
-    } catch (err: any) {
-      const status = err?.statusCode ?? err?.status ?? 500;
-      const code = err?.data?.error?.code ?? err?.code ?? "llm_error";
-      const message = err?.data?.error?.message ?? err?.message ?? String(err);
-      blocked = { status, code, message };
-      reply = `Request halted by Forkbase gateway (${status} ${code}): ${message}`;
-      emit({ type: "error", status, code, message });
+      if (!parseGlitch) break;
+      const wrote = trace.some((t) => t.ok && WRITE_TOOL.test(t.tool));
+      console.warn(`[agent] model tool-call parse glitch (attempt ${attempt}, wrote=${wrote})`);
+      if (wrote) { streamRef = null; break; }
+      emit({ type: "text-reset" });
+    }
+
+    // A glitch after writes: finish with a text-only turn built from the tool results so far.
+    if (parseGlitch && !reply.trim() && !blocked) {
+      try {
+        const results = trace.map((t) => ({ tool: t.tool, ok: t.ok, output: t.output.slice(0, 600) }));
+        const followUp = streamText({
+          model: provider.chatModel(MODEL()),
+          system: SYSTEM_PROMPT,
+          messages: [
+            ...messages,
+            { role: "user" as const, content: `Tool results so far (already done, do not repeat them):\n${JSON.stringify(results).slice(0, 6000)}\n\nNow write your reply to the customer. Do not call any tools.` },
+          ],
+          temperature: 0.1,
+          maxOutputTokens: 2048,
+        });
+        for await (const part of followUp.fullStream) {
+          if (part.type === "text-delta") {
+            reply += part.text;
+            emit({ type: "text-delta", delta: part.text });
+          }
+        }
+      } catch (err: any) {
+        console.warn("[agent] glitch follow-up failed:", err?.message ?? err);
+      }
     }
 
     // Reasoning models sometimes stop after the last tool call without writing an answer.

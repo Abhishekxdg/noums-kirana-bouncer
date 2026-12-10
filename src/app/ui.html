@@ -1451,7 +1451,7 @@ function renderChat() {
       ? `<div><span class="spinner"></span>${esc(m.statusText || "Checking store...")}</div>`
       : formatText(m.content);
     const notice = !m.streaming && m.status === "held"
-      ? `<div class="genui-notice gn-hold">Held by The Bouncer for store owner approval (check Bouncer tab).</div>`
+      ? `<div class="genui-notice gn-hold"><strong>Waiting for the store owner.</strong> ${m.reasons?.length ? esc(m.reasons.map(humanReason).join(" · ")) + "." : "The Bouncer held this for approval."} Nothing has been charged or changed yet.</div>`
       : !m.streaming && m.status === "merged" && m.hasRefund
         ? `<div class="genui-notice gn-ok">Refund confirmed and processed to original payment method.</div>`
         : "";
@@ -1514,11 +1514,14 @@ async function sendChat() {
             aiMsg.cards.push({ type: "bill", data: ev.data });
           }
         } else if (ev.type === "text-delta") aiMsg.content += ev.delta;
+        else if (ev.type === "text-reset") { aiMsg.content = ""; aiMsg.statusText = "Retrying…"; }
         else if (ev.type === "error") aiMsg.content = "We couldn't complete that automatically. Please try again.";
         else if (ev.type === "done") {
           const r = ev.result;
           aiMsg.content = r.reply || aiMsg.content;
           aiMsg.status = r.outcome?.status || r.run?.status;
+          aiMsg.reasons = normReasons(r.outcome?.reasons).flatMap((x) => String(x).split(/;\s*/)).filter(Boolean);
+          aiMsg.runId = r.run?.id || r.runId;
           aiMsg.hasRefund = (r.trace || []).some((t) => t.tool === "billing__create_refund" && t.ok);
           aiMsg.streaming = false;
         }
