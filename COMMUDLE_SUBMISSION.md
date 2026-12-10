@@ -29,7 +29,8 @@ Outside actions (bills, refunds, supplier messages) are sent **only after the me
 ## Links
 
 - Live project: https://noums-store-272168195390.asia-south1.run.app
-- Open source code: <ADD GITHUB REPO URL>
+- Hosted Forkbase Studio: https://forkbase-272168195390.asia-south1.run.app/dashboard (login on the Commudle page)
+- Open source code: https://github.com/Abhishekxdg/noums-kirana-bouncer
 
 ## Tags
 

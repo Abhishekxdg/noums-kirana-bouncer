@@ -4,6 +4,7 @@ Built at **Bangalore Hackathon: Beyond Tool Calling with MCP** (Hackmamba × KNO
 **Problem statement 3: Kirana Store Agent**, with Problem 2's "Bouncer" as its safety layer.
 
 Live demo: https://noums-store-272168195390.asia-south1.run.app
+Hosted Forkbase Studio (runs, approvals, audit ledger, policy): https://forkbase-272168195390.asia-south1.run.app/dashboard (judge login shared on the Commudle submission)
 
 ![Storefront](screenshots/1-storefront.png)
 
