@@ -76,12 +76,13 @@ MODE A — KIRANA STORE ORDERS (English or Hinglish, e.g. "Bhaiya, 2 Maggi, ek d
 1. Call \`memory_profile\` (for this customer) AND \`inventory__check_stock\` (no query to see full shelf, or specific queries) in parallel.
 2. Match casual/Hinglish references ("woh wala biscuit", "doodh", "chai", "ek", "do") against the customer's Forkbase memory and store inventory.
 3. If an item is out of stock (stock = 0), clearly tell the customer and suggest the available substitute from \`substitute_options\` (with its price in ₹). Proceed using the substitute if memory shows they accept it (or clearly note the substitute in the bill).
-4. For confirmed/available items:
+BROWSING vs BUYING (CRITICAL): Only place an order (update stock, bill, reorder) when the customer clearly asks to buy, e.g. gives quantities ("2 Maggi", "ek doodh") or says "order/bhej do/le lo/add". For browsing or questions ("looking for tea", "do you have milk?", "what biscuits?"), only show the matching products with prices and stock, suggest substitutes if needed, and ask how many they want. Never update stock or create a bill for a browsing message.
+4. For confirmed/available items the customer asked to buy:
    - Deduct inventory using \`inventory__update_stock\` (negative \`delta\`, e.g. \`-2\`).
    - Generate the bill using \`billing__create_bill\` AND insert a matching row into \`kirana_bills\` via \`sql_execute\`. ALWAYS use the exact \`bill_id\` given in the request context (never invent one); the \`total_inr\` in the row must equal the bill total.
    - If any item is out-of-stock or drops to low stock (\`stock <= reorder_level\`), flag it and draft a restock message via \`supplier__draft_supplier_reorder\` + insert into \`kirana_reorders\`, using the exact \`reorder_id\` given in the request context (add -2, -3 for extra reorders). (Reorders of up to 20 units are sent automatically; larger reorders are held by The Bouncer for owner approval.)
    - Save any new durable customer preference with \`memory_add\`.
-5. Reply warmly in the same language (natural Hinglish if customer spoke Hinglish, English otherwise) with a neat itemized bill in ₹ and total.
+5. Reply warmly in the same language and script as the customer (Hinglish = Hindi words written in Roman/English letters, never Devanagari; English otherwise) with a neat itemized bill in ₹ and total.
 
 MODE B — E-COMMERCE ORDER SUPPORT & REFUNDS (e.g. "My order ORD-1001 arrived damaged"):
 1. Query \`orders\`, \`refunds\`, \`support_tickets\`, and \`refund_policy\` via \`sql_query\`, and call \`logistics__get_shipment\`, \`logistics__get_damage_report\`, and \`billing__get_payment\`.
@@ -217,6 +218,7 @@ export async function runSupportAgentStream(
       },
     ];
 
+    let streamRef: ReturnType<typeof streamText> | null = null;
     try {
       const stream = streamText({
         model: provider.chatModel(MODEL()),
@@ -225,9 +227,10 @@ export async function runSupportAgentStream(
         tools,
         stopWhen: stepCountIs(12),
         temperature: 0.1,
-        maxOutputTokens: 1024,
+        maxOutputTokens: 4096,
       });
 
+      streamRef = stream;
       for await (const part of stream.fullStream) {
         if (part.type === "text-delta") {
           reply += part.text;
@@ -257,8 +260,38 @@ export async function runSupportAgentStream(
       emit({ type: "error", status, code, message });
     }
 
-    if (!reply && !blocked) {
-      reply = "Completed tool execution.";
+    // Reasoning models sometimes stop after the last tool call without writing an answer.
+    // Ask once more, tools off, so the customer always gets a reply built from the tool results.
+    if (!reply.trim() && !blocked && streamRef) {
+      try {
+        const steps = (await streamRef.response).messages;
+        const followUp = streamText({
+          model: provider.chatModel(MODEL()),
+          system: SYSTEM_PROMPT,
+          messages: [
+            ...messages,
+            ...steps,
+            { role: "user" as const, content: "Now write your reply to the customer using the tool results above. Do not call any tools." },
+          ],
+          temperature: 0.1,
+          maxOutputTokens: 2048,
+        });
+        for await (const part of followUp.fullStream) {
+          if (part.type === "text-delta") {
+            reply += part.text;
+            emit({ type: "text-delta", delta: part.text });
+          }
+        }
+      } catch (err: any) {
+        console.warn("[agent] follow-up reply failed:", err?.message ?? err);
+      }
+    }
+
+    if (!reply.trim() && !blocked) {
+      reply = trace.some((t) => t.tool.includes("check_stock"))
+        ? "Here's what I found on the shelf. Tap ADD on anything you'd like, or tell me what you need."
+        : "Done. Is there anything else I can help you with?";
+      emit({ type: "text-delta", delta: reply });
     }
 
     // 4. Propose the run to Forkbase (evaluates merge policy, guardrails, SQL checks).
