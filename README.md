@@ -33,6 +33,12 @@ Every tool call, model call and SQL statement is logged in the run's audit ledge
 
 ![Bouncer](screenshots/3-bouncer-approvals.png)
 
+**Rules simulator.** The Bouncer's **Rules** tab lets the owner move the auto-merge limits (order ₹ cap, reorder unit cap), preview which past runs would flip between auto and held, and then push the new policy to Forkbase live. The preview replays each run's recorded actions; held runs are also re-checked by Forkbase's merge engine (`POST /agents/v1/policies/check`) without merging.
+
+**Instant hold alerts.** Forkbase run events (`run.held`, `run.merged`, `run.rejected`, `run.undone`) arrive through a signed Forkbase webhook (HMAC-verified), with the event feed as a fallback, and are pushed to the browser over SSE. A held run pops an alert in about 3 seconds, with Forkbase's signed one-tap approval link and an optional desktop notification.
+
+![Rules simulator](screenshots/6-rules-simulator.png)
+
 ## MCP servers and tools (`src/sandbox/server.ts`)
 
 | MCP server | Tools |
